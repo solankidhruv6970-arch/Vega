@@ -8,9 +8,11 @@ import { assertSafePublicUrl, readBodyWithLimit, safeFetch } from './server/urlG
 import {
   cleanText,
   extractFromHtml,
+  isDedicatedEmbedUrl,
   mergeSeasonGroups,
   resolveSafeUrl,
   resolveVideoFromHtml,
+  toKnownEmbedUrl,
 } from './server/extractor.ts';
 import { escapeHtml, renderVideosOnlyBrowserHtml } from './server/browserView.ts';
 import { isFramingBlocked } from './server/embedGuard.ts';
@@ -564,13 +566,16 @@ async function resolveVideoPage(
             const iframeSrc = oJson.html.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1];
             if (iframeSrc) {
               const absIframe = new URL(iframeSrc.replace(/&amp;/gi, '&'), finalUrl).toString();
-              resolved.ok = true;
-              resolved.embedUrl = absIframe;
-              resolved.candidates = [
-                { embedUrl: absIframe, downloadable: false, label: 'Embedded player' },
-              ];
-              if (!resolved.thumbnail && oJson.thumbnail_url) resolved.thumbnail = oJson.thumbnail_url;
-              if (!resolved.title && oJson.title) resolved.title = oJson.title;
+              const normalizedEmbed = toKnownEmbedUrl(absIframe) ?? absIframe;
+              if (isDedicatedEmbedUrl(normalizedEmbed)) {
+                resolved.ok = true;
+                resolved.embedUrl = normalizedEmbed;
+                resolved.candidates = [
+                  { embedUrl: normalizedEmbed, downloadable: false, label: 'Embedded player' },
+                ];
+                if (!resolved.thumbnail && oJson.thumbnail_url) resolved.thumbnail = oJson.thumbnail_url;
+                if (!resolved.title && oJson.title) resolved.title = oJson.title;
+              }
             }
           }
         }
@@ -659,9 +664,30 @@ async function resolveVideoPage(
           // Up to 2 safe nested iframe hops (common on anime/video aggregators)
           if (depth < 3 && innerResolved.ok && innerResolved.embedUrl && innerResolved.embedUrl !== embedUrl) {
             const nested = await probeOne(innerResolved.embedUrl, innerOrigin, depth + 1);
-            if (nested.mediaUrl) {
+            if (nested.mediaUrl || (nested.framable && isDedicatedEmbedUrl(nested.embedUrl))) {
               return nested;
             }
+          }
+          // Reject plain full website pages (headers/navbars/many links, no video stream) so we NEVER open a website inside the player!
+          const linkCount = (innerHtml.match(/<a\b[^>]*href=/gi) || []).length;
+          const hasNavChrome = /<nav\b|<header\b/i.test(innerHtml);
+          const sameOriginAsPage = innerOrigin === new URL(finalUrl).origin + '/';
+          const looksLikeFullWebsite =
+            (hasNavChrome && linkCount >= 8) || (sameOriginAsPage && linkCount >= 6);
+          if (looksLikeFullWebsite && !isKnownIframeOnlyHost(embedUrl)) {
+            return {
+              embedUrl,
+              framable: false,
+              fetchError: 'Skipped a webpage link instead of a direct video player.',
+            };
+          }
+          // Also refuse non-dedicated embed URLs when probing returned HTML with no video stream
+          if (!isDedicatedEmbedUrl(embedUrl)) {
+            return {
+              embedUrl,
+              framable: false,
+              fetchError: 'No playable video stream found at this player link.',
+            };
           }
         }
         const frameCheck = isFramingBlocked(inner.response.headers, reqOrigin);
@@ -673,6 +699,13 @@ async function resolveVideoPage(
             embedUrl,
             framable: false,
             fetchError: formatUpstreamErrorMessage(inner.response.status),
+          };
+        }
+        if (!isDedicatedEmbedUrl(embedUrl)) {
+          return {
+            embedUrl,
+            framable: false,
+            fetchError: 'No playable video player found at this link.',
           };
         }
         return { embedUrl, framable: true, referer: innerOrigin };
@@ -773,8 +806,8 @@ async function resolveVideoPage(
     }
 
     // When server-side probe hit a timeout/network/bot-guard error (no X-Frame-Options/CSP block),
-    // keep the non-blocked embedUrl candidates so the user's own browser can load the legitimate player.
-    const unblockedEmbeds = probes.filter((p) => !p.blockedReason);
+    // keep ONLY verified dedicated embed player URLs — NEVER dump a regular website into the video iframe.
+    const unblockedEmbeds = probes.filter((p) => !p.blockedReason && isDedicatedEmbedUrl(p.embedUrl));
     if (unblockedEmbeds.length > 0) {
       const merged: Record<string, unknown> = {
         ...resolved,
@@ -789,6 +822,22 @@ async function resolveVideoPage(
       setCachedResolve(finalUrl, merged);
       return { data: merged, cacheHit: false };
     }
+    // No direct stream and no genuine dedicated video player found — return a clear error instead of opening a website!
+    return {
+      data: {
+        ok: false,
+        title: resolved.title,
+        thumbnail: resolved.thumbnail,
+        description: resolved.description,
+        year: resolved.year,
+        episodes: resolved.episodes,
+        seasons: resolved.seasons,
+        relatedItems: resolved.relatedItems,
+        episodesReason: resolved.episodesReason,
+        reason: 'Could not extract a direct video player from this page — only a website link was found.',
+      },
+      cacheHit: false,
+    };
   }
 
   await applySeasonGroups();

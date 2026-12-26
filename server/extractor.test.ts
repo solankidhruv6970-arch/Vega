@@ -496,7 +496,7 @@ test('extractFromHtml extracts videos from __NEXT_DATA__ and window.__INITIAL_ST
   const videos = res.items.filter((i) => i.kind === 'video');
   assert.equal(videos.length, 2);
   assert.ok(videos.some((v) => v.title === 'Alpine Train' && v.downloadable === true));
-  assert.ok(videos.some((v) => v.title === 'City Night' && v.isHls === true && v.downloadable === false));
+  assert.ok(videos.some((v) => v.title === 'City Night' && v.isHls === true && v.downloadable === true));
 });
 
 test('extractFromHtml reports emptyReason when page is JavaScript-only or has no videos', () => {
@@ -720,3 +720,29 @@ test('resolveVideoFromHtml decodes atob payloads, finds <a> known embeds, decode
   assert.equal(linkRes.ok, true);
   assert.ok(linkRes.embedUrl?.includes('player.vimeo.com/video/1084537'));
 });
+
+test('never treats regular webpage URLs in data-url/data-link/data-video as iframe embedUrl', () => {
+  const html = `
+    <html>
+      <head><title>Browse Videos</title></head>
+      <body>
+        <article class="card" data-video="https://other.example/watch/cool-movie">
+          <img src="https://other.example/thumb.jpg" alt="Cool Movie" />
+          <h3>Cool Movie</h3>
+        </article>
+        <button data-url="https://other.example/movie/second-film" data-link="https://other.example/tv/show-1">Open</button>
+        <iframe src="https://other.example/watch/not-an-embed"></iframe>
+      </body>
+    </html>
+  `;
+  const extracted = extractFromHtml(html, 'https://site.example/', 200);
+  const badCard = extracted.items.find((i) => i.title === 'Cool Movie');
+  assert.ok(badCard);
+  assert.equal(badCard?.embedUrl, undefined);
+  assert.equal(badCard?.needsResolve, true);
+
+  const resolved = resolveVideoFromHtml(html, 'https://site.example/page', 200);
+  assert.equal(resolved.ok, false);
+  assert.equal(resolved.embedUrl, undefined);
+});
+

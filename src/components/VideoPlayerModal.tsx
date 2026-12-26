@@ -248,6 +248,23 @@ export function VideoPlayerModal({
     )
   );
   const [candidates, setCandidates] = useState<StreamCandidate[]>(() => {
+    const hasDirectMedia =
+      Boolean(item.mediaUrl) &&
+      item.mediaUrl !== item.embedUrl &&
+      /\.(mp4|webm|m4v|mov|mkv|ogv|m3u8)(\?|#|$)/i.test(item.mediaUrl);
+    if (hasDirectMedia) {
+      return [
+        {
+          mediaUrl: item.mediaUrl,
+          isHls: Boolean(item.isHls || /\.m3u8(\?|#|$)/i.test(item.mediaUrl)),
+          downloadable: true,
+          label: item.isHls ? 'HLS stream' : 'Direct video',
+        },
+        ...(item.embedUrl
+          ? [{ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' }]
+          : []),
+      ];
+    }
     if (item.embedUrl) {
       return [{ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' }];
     }
@@ -527,7 +544,24 @@ export function VideoPlayerModal({
       setSelectedSeasonNum(matchingSeason?.seasonNumber ?? nextGroups[0]?.seasonNumber ?? 1);
     }
 
-    if (item.embedUrl) {
+    const hasDirectMedia =
+      Boolean(item.mediaUrl) &&
+      item.mediaUrl !== item.embedUrl &&
+      /\.(mp4|webm|m4v|mov|mkv|ogv|m3u8)(\?|#|$)/i.test(item.mediaUrl);
+    if (hasDirectMedia) {
+      setCandidates([
+        {
+          mediaUrl: item.mediaUrl,
+          isHls: Boolean(item.isHls || /\.m3u8(\?|#|$)/i.test(item.mediaUrl)),
+          downloadable: true,
+          label: item.isHls ? 'HLS stream' : 'Direct video',
+        },
+        ...(item.embedUrl
+          ? [{ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' }]
+          : []),
+      ]);
+      setResolving(false);
+    } else if (item.embedUrl) {
       setCandidates([{ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' }]);
       setResolving(false);
     } else if (cachedCands) {

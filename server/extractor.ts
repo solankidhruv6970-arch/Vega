@@ -148,6 +148,14 @@ const KNOWN_EMBED_HOST_RE =
 const SKIP_IFRAME_RE =
   /(doubleclick|googlesyndication|googletagmanager|google-analytics|facebook\.com\/plugins|twitter\.com\/widgets|platform\.twitter|instagram\.com\/embed|disqus\.com|recaptcha|hcaptcha|turnstile|challenges\.cloudflare|adservice|adserver|popads|exoclick|juicyads|trafficjunky|stripe\.com|paypal\.com|intercom|crisp\.chat|zendesk|about:blank|javascript:)/i;
 
+export function isDedicatedEmbedUrl(rawUrl: string): boolean {
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return false;
+  if (SKIP_IFRAME_RE.test(rawUrl)) return false;
+  if (KNOWN_EMBED_HOST_RE.test(rawUrl)) return true;
+  if (toKnownEmbedUrl(rawUrl)) return true;
+  return false;
+}
+
 export function isLikelyVideoIframe(
   iframeUrl: string,
   widthAttr?: string,
@@ -162,8 +170,8 @@ export function isLikelyVideoIframe(
   if ((Number.isFinite(w) && w > 0 && w <= 40) || (Number.isFinite(h) && h > 0 && h <= 40)) {
     return false;
   }
-  // Accept likely video/player paths or iframes with sensible video dimensions
-  if (/(\/video|\/watch|\/stream|\/play|\/media|\/frame|\/tv|\/movie|\/ep)/i.test(iframeUrl)) {
+  // Accept explicit iframe player/embed paths or iframes with sensible video dimensions
+  if (/(\/embed|\/player|\/frame|\/e\/[a-z0-9_-]{4,})/i.test(iframeUrl)) {
     return true;
   }
   if (Number.isFinite(w) && Number.isFinite(h) && w >= 200 && h >= 120) {
@@ -576,7 +584,8 @@ function extractInlineEmbedUrls(scriptText: string, baseUrl: string): string[] {
     if (!resolved) return;
     const normalized = toKnownEmbedUrl(resolved) ?? resolved;
     if (seen.has(normalized)) return;
-    if (!isLikelyVideoIframe(normalized)) return;
+    // Never turn regular webpages into iframe embeds from inline JS strings
+    if (!isDedicatedEmbedUrl(normalized)) return;
     seen.add(normalized);
     results.push(normalized);
   };
@@ -878,18 +887,22 @@ export function extractFromHtml(html: string, baseUrl: string, status = 200): Ex
     baseUrl
   );
   if (ogVideo) {
-    const isDirect = VIDEO_EXT_RE.test(ogVideo);
+    const isDirect = VIDEO_EXT_RE.test(ogVideo) && !/\.mpd(\?|#|$)/i.test(ogVideo);
     const isHls = HLS_RE.test(ogVideo);
+    const normalizedOgEmbed = isDirect
+      ? undefined
+      : toKnownEmbedUrl(ogVideo) ?? (isDedicatedEmbedUrl(ogVideo) ? ogVideo : undefined);
     pushItem({
       kind: 'video',
       title: cleanText($('meta[property="og:title"]').attr('content')) || siteTitle,
       thumbnail: ogImage,
-      mediaUrl: ogVideo,
-      embedUrl: isDirect ? undefined : ogVideo,
+      mediaUrl: isDirect ? ogVideo : normalizedOgEmbed ?? baseUrl,
+      embedUrl: normalizedOgEmbed,
       pageUrl: baseUrl,
       description,
-      downloadable: isDirect && !isHls,
+      downloadable: isDirect,
       isHls,
+      needsResolve: !isDirect && !normalizedOgEmbed,
     });
   }
 
@@ -955,8 +968,11 @@ export function extractFromHtml(html: string, baseUrl: string, status = 200): Ex
         node.attr('data-preview');
       const mediaUrl = resolveSafeUrl(rawUrl, baseUrl);
       if (!mediaUrl) return;
-      const isDirect = VIDEO_EXT_RE.test(mediaUrl);
+      const isDirect = VIDEO_EXT_RE.test(mediaUrl) && !/\.mpd(\?|#|$)/i.test(mediaUrl);
       const isHls = HLS_RE.test(mediaUrl);
+      const dedicatedEmbed = isDirect
+        ? undefined
+        : toKnownEmbedUrl(mediaUrl) ?? (isDedicatedEmbedUrl(mediaUrl) ? mediaUrl : undefined);
       const thumbnail = pickThumbnail($, node, baseUrl) || ogImage;
       const container = node.closest('article, figure, li, .card, .video, section, div');
       const title =
@@ -965,7 +981,7 @@ export function extractFromHtml(html: string, baseUrl: string, status = 200): Ex
         humanizeFromUrl(mediaUrl);
       const pageUrl =
         resolveSafeUrl(node.attr('href') || node.find('a[href]').first().attr('href'), baseUrl) ??
-        baseUrl;
+        (!isDirect && !dedicatedEmbed ? mediaUrl : baseUrl);
       const duration = extractDurationFromContainer(
         cleanText(container.text()),
         node.attr('data-duration')
@@ -975,12 +991,13 @@ export function extractFromHtml(html: string, baseUrl: string, status = 200): Ex
         kind: 'video',
         title,
         thumbnail,
-        mediaUrl,
-        embedUrl: isDirect ? undefined : mediaUrl,
+        mediaUrl: isDirect ? mediaUrl : dedicatedEmbed ?? pageUrl,
+        embedUrl: dedicatedEmbed,
         pageUrl,
         duration,
-        downloadable: isDirect && !isHls,
+        downloadable: isDirect,
         isHls,
+        needsResolve: !isDirect && !dedicatedEmbed,
       });
     }
   );
@@ -1648,11 +1665,11 @@ function extractStructuredScriptVideos(
         title: cleanText(rawTitle || '') || siteTitle || humanizeFromUrl(mediaUrl),
         thumbnail,
         mediaUrl,
-        embedUrl: knownEmbed ?? undefined,
+        embedUrl: undefined,
         pageUrl: pageUrl ?? baseUrl,
         description: rawDesc ? cleanText(rawDesc).slice(0, 400) : undefined,
         duration: formatIsoDuration(rawDur) || (rawDur && DURATION_RE.test(rawDur) ? rawDur : undefined),
-        downloadable: !isHls && /\.(mp4|webm)(\?|#|$)/i.test(mediaUrl),
+        downloadable: true,
         isHls,
       });
     } else if (knownEmbed && KNOWN_EMBED_HOST_RE.test(knownEmbed)) {
@@ -2363,7 +2380,7 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
     }
   }
 
-  // 6. Embedded iframes (accepts known video hosts AND legitimate custom-domain video iframes, skipping ads/captchas)
+  // 6. Embedded iframes (skip same-page/homepage URLs and non-player iframes)
   $('iframe').each((_, el) => {
     const frame = $(el);
     const raw =
@@ -2375,11 +2392,19 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
       frame.attr('data-embed');
     const embedUrl = resolveSafeUrl(raw, baseUrl);
     if (!embedUrl) return;
+    if (embedUrl === baseUrl) return;
+    try {
+      const parsed = new URL(embedUrl);
+      if ((parsed.pathname === '/' || parsed.pathname === '') && !parsed.search) return;
+    } catch {
+      return;
+    }
     if (!isLikelyVideoIframe(embedUrl, frame.attr('width'), frame.attr('height'))) return;
+    const normalized = toKnownEmbedUrl(embedUrl) ?? embedUrl;
     addCandidate({
-      embedUrl: toKnownEmbedUrl(embedUrl) ?? embedUrl,
+      embedUrl: normalized,
       downloadable: false,
-      label: KNOWN_EMBED_HOST_RE.test(embedUrl) ? 'Embedded player' : 'External player',
+      label: KNOWN_EMBED_HOST_RE.test(normalized) ? 'Embedded player' : 'External player',
     });
   });
 
@@ -2431,7 +2456,7 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
           downloadable: true,
           label: cleanText(node.text()) || (isHls ? 'HLS stream' : 'Direct video'),
         });
-      } else if (!SKIP_IFRAME_RE.test(targetUrl) && isLikelyVideoIframe(targetUrl)) {
+      } else if (!SKIP_IFRAME_RE.test(targetUrl) && isDedicatedEmbedUrl(targetUrl)) {
         addCandidate({
           embedUrl: toKnownEmbedUrl(targetUrl) ?? targetUrl,
           downloadable: false,
