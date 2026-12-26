@@ -746,3 +746,20 @@ test('never treats regular webpage URLs in data-url/data-link/data-video as ifra
   assert.equal(resolved.embedUrl, undefined);
 });
 
+test('recognizes expanded video embed player hosts and /embed- paths', () => {
+  const html = `
+    <html>
+      <head><title>Episode 1</title></head>
+      <body>
+        <iframe src="https://vidlink.pro/tv/1399/1/1"></iframe>
+        <iframe src="https://host.example/embed-abc987.html"></iframe>
+      </body>
+    </html>
+  `;
+  const resolved = resolveVideoFromHtml(html, 'https://site.example/watch/ep-1', 200);
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.embedUrl, 'https://vidlink.pro/tv/1399/1/1');
+  assert.ok(resolved.candidates?.some((c) => c.embedUrl === 'https://host.example/embed-abc987.html'));
+});
+
+

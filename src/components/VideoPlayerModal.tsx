@@ -41,7 +41,7 @@ import type {
   VegaSettings,
 } from '../types';
 import { formatDuration } from '../utils/format';
-import { resolveMediaSrc } from '../utils/url';
+import { isLikelyRealEmbedUrl, resolveMediaSrc } from '../utils/url';
 import {
   buildForYouItems,
   buildSeasonGroups,
@@ -231,17 +231,22 @@ export function VideoPlayerModal({
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' } | null>(null);
   const pendingSingleTapRef = useRef<number | null>(null);
 
+  const safeItemEmbedUrl = isLikelyRealEmbedUrl(item.embedUrl) ? item.embedUrl : undefined;
+  const shouldResolveItem = Boolean(
+    item.needsResolve || (item.embedUrl && !safeItemEmbedUrl)
+  );
+
   // Hydrate initial state synchronously from streamCache when available
   const initialCached =
-    item.needsResolve && !item.embedUrl && !item.isLocalSample && !item.isLocalFile
+    shouldResolveItem && !safeItemEmbedUrl && !item.isLocalSample && !item.isLocalFile
       ? getCachedStream(item.pageUrl || item.mediaUrl)
       : null;
   const initialCands = buildCandidatesFromCache(initialCached);
 
   const [resolving, setResolving] = useState<boolean>(
     Boolean(
-      item.needsResolve &&
-        !item.embedUrl &&
+      shouldResolveItem &&
+        !safeItemEmbedUrl &&
         !item.isLocalSample &&
         !item.isLocalFile &&
         !initialCands
@@ -260,16 +265,16 @@ export function VideoPlayerModal({
           downloadable: true,
           label: item.isHls ? 'HLS stream' : 'Direct video',
         },
-        ...(item.embedUrl
-          ? [{ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' }]
+        ...(safeItemEmbedUrl
+          ? [{ embedUrl: safeItemEmbedUrl, downloadable: false, label: 'Embedded player' }]
           : []),
       ];
     }
-    if (item.embedUrl) {
-      return [{ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' }];
+    if (safeItemEmbedUrl) {
+      return [{ embedUrl: safeItemEmbedUrl, downloadable: false, label: 'Embedded player' }];
     }
     if (initialCands) return initialCands;
-    if (item.needsResolve) return [];
+    if (shouldResolveItem) return [];
     return [
       {
         mediaUrl: item.mediaUrl,
@@ -473,8 +478,12 @@ export function VideoPlayerModal({
       resolveAbortRef.current = null;
     }
 
+    const nextSafeEmbed = isLikelyRealEmbedUrl(item.embedUrl) ? item.embedUrl : undefined;
+    const nextNeedsResolve = Boolean(
+      item.needsResolve || (item.embedUrl && !nextSafeEmbed)
+    );
     const cached =
-      item.needsResolve && !item.embedUrl && !item.isLocalSample && !item.isLocalFile
+      nextNeedsResolve && !nextSafeEmbed && !item.isLocalSample && !item.isLocalFile
         ? getCachedStream(item.pageUrl || item.mediaUrl)
         : null;
     const cachedCands = buildCandidatesFromCache(cached);
@@ -556,18 +565,18 @@ export function VideoPlayerModal({
           downloadable: true,
           label: item.isHls ? 'HLS stream' : 'Direct video',
         },
-        ...(item.embedUrl
-          ? [{ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' }]
+        ...(nextSafeEmbed
+          ? [{ embedUrl: nextSafeEmbed, downloadable: false, label: 'Embedded player' }]
           : []),
       ]);
       setResolving(false);
-    } else if (item.embedUrl) {
-      setCandidates([{ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' }]);
+    } else if (nextSafeEmbed) {
+      setCandidates([{ embedUrl: nextSafeEmbed, downloadable: false, label: 'Embedded player' }]);
       setResolving(false);
     } else if (cachedCands) {
       setCandidates(cachedCands);
       setResolving(false);
-    } else if (item.needsResolve && !item.isLocalSample && !item.isLocalFile) {
+    } else if (nextNeedsResolve && !item.isLocalSample && !item.isLocalFile) {
       setCandidates([]);
       setResolving(true);
     } else {
@@ -705,10 +714,11 @@ export function VideoPlayerModal({
 
   // Trigger watch-page resolution when current item requires resolving
   useEffect(() => {
-    if (item.isLocalSample || item.isLocalFile || item.embedUrl) return;
+    const hasSafeEmbed = isLikelyRealEmbedUrl(item.embedUrl);
+    if (item.isLocalSample || item.isLocalFile || hasSafeEmbed) return;
     const targetUrl = item.pageUrl || item.mediaUrl;
     if (!targetUrl || targetUrl.startsWith('local://')) return;
-    if (item.needsResolve && !getCachedStream(targetUrl)) {
+    if ((item.needsResolve || Boolean(item.embedUrl)) && !getCachedStream(targetUrl)) {
       resolveWatchPage(targetUrl);
     }
     return () => {
@@ -1738,7 +1748,7 @@ export function VideoPlayerModal({
         setCandidates([{ mediaUrl: ep.mediaUrl, isHls: /\.m3u8(\?|#|$)/i.test(ep.mediaUrl), downloadable: /\.(mp4|webm)(\?|#|$)/i.test(ep.mediaUrl) }]);
         setCandidateIndex(0);
         setResolving(false);
-      } else if (ep.embedUrl) {
+      } else if (isLikelyRealEmbedUrl(ep.embedUrl)) {
         setCandidates([{ embedUrl: ep.embedUrl, downloadable: false }]);
         setCandidateIndex(0);
         setResolving(false);
@@ -1775,11 +1785,14 @@ export function VideoPlayerModal({
       setActiveTitle(nextMedia.title);
       setActivePageUrl(nextMedia.pageUrl || nextMedia.mediaUrl);
       setActiveEpisodeId(nextMedia.id);
-      if (nextMedia.embedUrl) {
-        setCandidates([{ embedUrl: nextMedia.embedUrl, downloadable: false }]);
+      const safeCardEmbed = isLikelyRealEmbedUrl(nextMedia.embedUrl)
+        ? nextMedia.embedUrl
+        : undefined;
+      if (safeCardEmbed) {
+        setCandidates([{ embedUrl: safeCardEmbed, downloadable: false }]);
         setCandidateIndex(0);
         setResolving(false);
-      } else if (!nextMedia.needsResolve && nextMedia.mediaUrl) {
+      } else if (!nextMedia.needsResolve && !nextMedia.embedUrl && nextMedia.mediaUrl) {
         setCandidates([{ mediaUrl: nextMedia.mediaUrl, isHls: nextMedia.isHls, downloadable: nextMedia.downloadable }]);
         setCandidateIndex(0);
         setResolving(false);

@@ -29,7 +29,7 @@ export interface CachedResolvedStream {
 
 const STREAM_CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutes
 const MAX_CACHE_ENTRIES = 80;
-const SESSION_KEY = 'vega_resolved_streams_v1';
+const SESSION_KEY = 'vega_resolved_streams_v2';
 
 const memoryCache = new Map<string, CachedResolvedStream>();
 const inFlightRequests = new Map<string, Promise<CachedResolvedStream>>();
@@ -43,6 +43,7 @@ function hydrateSessionCache(): void {
   if (hydratedFromSession || typeof sessionStorage === 'undefined') return;
   hydratedFromSession = true;
   try {
+    sessionStorage.removeItem('vega_resolved_streams_v1');
     const raw = sessionStorage.getItem(SESSION_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw) as Record<string, CachedResolvedStream>;
@@ -186,6 +187,7 @@ export async function clearServerCache(): Promise<void> {
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(SESSION_KEY);
+      sessionStorage.removeItem('vega_resolved_streams_v1');
     }
   } catch {
     // ignore

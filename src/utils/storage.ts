@@ -3,7 +3,7 @@ import type { CachedFeed, DownloadEntry, MediaItem, MediaSource, VegaSettings, W
 const KEYS = {
   sources: 'vega_sources_v1',
   selectedSource: 'vega_selected_source_v1',
-  feedCache: 'vega_feed_cache_v3',
+  feedCache: 'vega_feed_cache_v4',
   watchlist: 'vega_watchlist_v1',
   progress: 'vega_watch_progress_v1',
   downloads: 'vega_downloads_v1',
@@ -76,6 +76,7 @@ export function loadFeedCache(): Record<string, CachedFeed> {
   try {
     window.localStorage.removeItem('vega_feed_cache_v1');
     window.localStorage.removeItem('vega_feed_cache_v2');
+    window.localStorage.removeItem('vega_feed_cache_v3');
   } catch {
     // ignore
   }
@@ -123,6 +124,7 @@ export function clearCachedFeeds(): void {
     window.localStorage.removeItem(KEYS.feedCache);
     window.localStorage.removeItem('vega_feed_cache_v1');
     window.localStorage.removeItem('vega_feed_cache_v2');
+    window.localStorage.removeItem('vega_feed_cache_v3');
   } catch {
     // ignore
   }
@@ -133,6 +135,7 @@ export function clearAllVegaData(): void {
     Object.values(KEYS).forEach((key) => window.localStorage.removeItem(key));
     window.localStorage.removeItem('vega_feed_cache_v1');
     window.localStorage.removeItem('vega_feed_cache_v2');
+    window.localStorage.removeItem('vega_feed_cache_v3');
   } catch {
     // ignore
   }

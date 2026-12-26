@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   friendlySourceName,
+  isLikelyRealEmbedUrl,
   looksLikeUrl,
   normalizeUrlInput,
   resolveMediaSrc,
@@ -52,3 +53,17 @@ test('sanitizeDownloadFilename produces clean filenames with extensions', () => 
     'episode_1.ts'
   );
 });
+
+test('isLikelyRealEmbedUrl accepts dedicated video embeds and rejects ordinary webpages', () => {
+  assert.equal(isLikelyRealEmbedUrl('https://www.youtube-nocookie.com/embed/aqz-KE-bpKQ'), true);
+  assert.equal(isLikelyRealEmbedUrl('https://player.vimeo.com/video/76979871'), true);
+  assert.equal(isLikelyRealEmbedUrl('https://streamtape.com/e/abc12345'), true);
+  assert.equal(isLikelyRealEmbedUrl('https://vidlink.pro/movie/12345'), true);
+  assert.equal(isLikelyRealEmbedUrl('https://cdn.example.com/embed-xyz123.html'), true);
+  assert.equal(isLikelyRealEmbedUrl('https://site.example/watch/cool-movie'), false);
+  assert.equal(isLikelyRealEmbedUrl('https://site.example/movie/some-film'), false);
+  assert.equal(isLikelyRealEmbedUrl('https://site.example/tv/show-1'), false);
+  assert.equal(isLikelyRealEmbedUrl('https://doubleclick.net/embed/ad123'), false);
+  assert.equal(isLikelyRealEmbedUrl(undefined), false);
+});
+

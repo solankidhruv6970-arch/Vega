@@ -119,3 +119,20 @@ export function pickColorSeed(seed: string): string {
   }
   return COLOR_SEEDS[Math.abs(hash) % COLOR_SEEDS.length];
 }
+
+const CLIENT_EMBED_URL_RE =
+  /(youtube\.com\/embed|youtube-nocookie\.com\/embed|player\.vimeo\.com|dailymotion\.com\/embed|archive\.org\/embed|player\.twitch\.tv|streamable\.com\/e\/|rumble\.com\/embed|ok\.ru\/videoembed|vk\.com\/video_ext|blogger\.com\/video|streamtape|dood|mixdrop|filemoon|vidcloud|megacloud|mp4upload|vidhide|streamwish|vidsrc|abyss|short\.icu|kwik|rubystream|lulu|voe\.|vidoza|upstream|sbembed|vidplay|rabbitstream|vidlink|vidbinge|vidfast|multiembed|autoembed|2embed|smashy|superembed|moviesapi|embtaku|megaplay|rapid-cloud|dokicloud|mcloud|vizcloud|playhide|moonplayer|streamhub|sendvid|sibnet|mail\.ru\/video\/embed|fembed|yourupload|gcloud|dropload|goodstream|wolfstream|mycloud|\/embed\/|\/embed-|\/embed\?|\/player\/|\/player\?|\/frame\/|\/e\/[a-z0-9_-]{4,}|\/v\/[a-z0-9_-]{4,})/i;
+
+const CLIENT_SKIP_EMBED_RE =
+  /(doubleclick|googlesyndication|googletagmanager|google-analytics|facebook\.com\/plugins|twitter\.com\/widgets|platform\.twitter|instagram\.com\/embed|disqus\.com|recaptcha|hcaptcha|turnstile|challenges\.cloudflare|adservice|adserver|popads|exoclick|juicyads|trafficjunky|about:blank|javascript:)/i;
+
+/**
+ * Returns true only when a URL looks like a dedicated video player embed endpoint
+ * rather than a regular website page (e.g. /watch/, /movie/, /tv/, /video/, /ep/).
+ */
+export function isLikelyRealEmbedUrl(url: string | undefined | null): url is string {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (CLIENT_SKIP_EMBED_RE.test(url)) return false;
+  return CLIENT_EMBED_URL_RE.test(url);
+}
+

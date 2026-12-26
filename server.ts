@@ -647,6 +647,7 @@ async function resolveVideoPage(
             framable: true,
           };
         }
+        let looksLikeStandalonePlayer = false;
         if (innerType.includes('text/html')) {
           const innerHtml = await readBodyWithLimit(inner.response, 2 * 1024 * 1024);
           const innerResolved = resolveVideoFromHtml(innerHtml, inner.finalUrl, inner.response.status);
@@ -664,7 +665,7 @@ async function resolveVideoPage(
           // Up to 2 safe nested iframe hops (common on anime/video aggregators)
           if (depth < 3 && innerResolved.ok && innerResolved.embedUrl && innerResolved.embedUrl !== embedUrl) {
             const nested = await probeOne(innerResolved.embedUrl, innerOrigin, depth + 1);
-            if (nested.mediaUrl || (nested.framable && isDedicatedEmbedUrl(nested.embedUrl))) {
+            if (nested.mediaUrl || nested.framable) {
               return nested;
             }
           }
@@ -681,8 +682,15 @@ async function resolveVideoPage(
               fetchError: 'Skipped a webpage link instead of a direct video player.',
             };
           }
-          // Also refuse non-dedicated embed URLs when probing returned HTML with no video stream
-          if (!isDedicatedEmbedUrl(embedUrl)) {
+          // Recognize legitimate standalone cross-origin HTML5 player pages even on custom domains
+          const hasPlayerMarkers =
+            /<video\b|jwplayer|videojs|video\.js|hls\.js|plyr|artplayer|clappr|dplayer|shaka|dashjs|sources\s*:\s*\[/i.test(
+              innerHtml
+            );
+          looksLikeStandalonePlayer =
+            !sameOriginAsPage && !hasNavChrome && linkCount < 6 && hasPlayerMarkers;
+          // Refuse non-dedicated, non-player HTML pages with no video stream
+          if (!isDedicatedEmbedUrl(embedUrl) && !looksLikeStandalonePlayer) {
             return {
               embedUrl,
               framable: false,
@@ -701,7 +709,7 @@ async function resolveVideoPage(
             fetchError: formatUpstreamErrorMessage(inner.response.status),
           };
         }
-        if (!isDedicatedEmbedUrl(embedUrl)) {
+        if (!isDedicatedEmbedUrl(embedUrl) && !(looksLikeStandalonePlayer && inner.response.ok)) {
           return {
             embedUrl,
             framable: false,
