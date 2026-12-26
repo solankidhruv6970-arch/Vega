@@ -456,13 +456,74 @@ function walkJsonLd(node: unknown, onObject: (obj: Record<string, unknown>) => v
   }
 }
 
-function extractInlineMediaUrls(scriptText: string, baseUrl: string): Array<{ url: string; isHls: boolean }> {
-  const results: Array<{ url: string; isHls: boolean }> = [];
+export function decodeObfuscatedPayloads(rawText: string): string[] {
+  const decoded: string[] = [];
+  if (!rawText) return decoded;
   const seen = new Set<string>();
-  const unescaped = scriptText
+  const add = (val: string) => {
+    const clean = val.trim();
+    if (!clean || clean.length < 8 || clean.length > 20000 || seen.has(clean)) return;
+    if (!/(https?:\/\/|\/\/[a-z0-9.-]+\.[a-z]{2,}|\.(?:m3u8|mp4|webm|m4v|mov|mkv)|<iframe|<video|<source)/i.test(clean)) {
+      return;
+    }
+    seen.add(clean);
+    decoded.push(clean);
+  };
+
+  // atob("...") / Base64.decode("...") payloads
+  const b64CallRe = /\b(?:atob|decodeBase64|b64decode|Base64\.decode)\s*\(\s*["']([A-Za-z0-9+/=_-]{16,8000})["']\s*\)/gi;
+  let m: RegExpExecArray | null;
+  let count = 0;
+  while ((m = b64CallRe.exec(rawText)) !== null && count < 20) {
+    count += 1;
+    try {
+      const normalized = m[1].replace(/-/g, '+').replace(/_/g, '/');
+      add(Buffer.from(normalized, 'base64').toString('utf8'));
+    } catch {
+      // ignore invalid base64
+    }
+  }
+
+  // decodeURIComponent("...") / unescape("...") payloads
+  const uriCallRe = /\b(?:decodeURIComponent|unescape)\s*\(\s*["']([^"']{16,4000})["']\s*\)/gi;
+  count = 0;
+  while ((m = uriCallRe.exec(rawText)) !== null && count < 20) {
+    count += 1;
+    try {
+      add(decodeURIComponent(m[1]));
+    } catch {
+      // ignore malformed URI escapes
+    }
+  }
+
+  return decoded;
+}
+
+function tryDecodeBase64Attribute(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 16 || trimmed.length > 2000) return null;
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('/') || trimmed.includes('<')) return null;
+  if (!/^[A-Za-z0-9+/=_-]+$/.test(trimmed)) return null;
+  try {
+    const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+    const out = Buffer.from(normalized, 'base64').toString('utf8').trim();
+    if (/^https?:\/\/|^\/\/[a-z0-9.-]+\.[a-z]{2,}|<iframe|<video/i.test(out)) {
+      return out;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function unescapeScriptString(scriptText: string): string {
+  return scriptText
     .replace(/\\u002F/gi, '/')
     .replace(/\\u003A/gi, ':')
     .replace(/\\u0026/gi, '&')
+    .replace(/\\u003D/gi, '=')
+    .replace(/\\u003F/gi, '?')
     .replace(/\\x2F/gi, '/')
     .replace(/\\x3A/gi, ':')
     .replace(/\\x26/gi, '&')
@@ -470,26 +531,73 @@ function extractInlineMediaUrls(scriptText: string, baseUrl: string): Array<{ ur
     .replace(/&#47;/gi, '/')
     .replace(/\\\//g, '/')
     .replace(/&amp;/gi, '&');
+}
+
+function extractInlineMediaUrls(scriptText: string, baseUrl: string): Array<{ url: string; isHls: boolean }> {
+  const results: Array<{ url: string; isHls: boolean }> = [];
+  const seen = new Set<string>();
+  const blobs = [unescapeScriptString(scriptText), ...decodeObfuscatedPayloads(scriptText).map(unescapeScriptString)];
 
   const pushMatch = (raw: string) => {
     const candidate = resolveSafeUrl(raw, baseUrl);
     if (!candidate || seen.has(candidate)) return;
     if (/\/(ads?|preroll|bumper|pixel|vast|vpaid)\//i.test(candidate)) return;
+    // Skip MPEG-DASH .mpd manifests here (not natively supported in <video>/hls.js)
+    if (/\.mpd(\?|#|$)/i.test(candidate)) return;
     seen.add(candidate);
     results.push({ url: candidate, isHls: HLS_RE.test(candidate) });
   };
 
-  // Absolute http(s) media URLs
-  const absRegex = /(https?:\/\/[^"'\s<>()\\]+?\.(?:m3u8|mp4|webm|m4v|mov|mkv|mpd)(?:\?[^"'\s<>()\\]*)?)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = absRegex.exec(unescaped)) !== null && results.length < 30) {
-    pushMatch(match[1]);
+  for (const blob of blobs) {
+    // Absolute http(s) media URLs
+    const absRegex = /(https?:\/\/[^"'\s<>()\\]+?\.(?:m3u8|mp4|webm|m4v|mov|mkv)(?:\?[^"'\s<>()\\]*)?)/gi;
+    let match: RegExpExecArray | null;
+    while ((match = absRegex.exec(blob)) !== null && results.length < 40) {
+      pushMatch(match[1]);
+    }
+
+    // Protocol-relative (//cdn.example/...) or quoted relative ("/hls/index.m3u8") media URLs
+    const relRegex = /["']((?:\/\/|\/)[^"'\s<>()\\]+?\.(?:m3u8|mp4|webm|m4v|mov|mkv)(?:\?[^"'\s<>()\\]*)?)["']/gi;
+    while ((match = relRegex.exec(blob)) !== null && results.length < 40) {
+      pushMatch(match[1]);
+    }
   }
 
-  // Protocol-relative (//cdn.example/...) or quoted relative ("/hls/index.m3u8") media URLs
-  const relRegex = /["']((?:\/\/|\/)[^"'\s<>()\\]+?\.(?:m3u8|mp4|webm|m4v|mov|mkv|mpd)(?:\?[^"'\s<>()\\]*)?)["']/gi;
-  while ((match = relRegex.exec(unescaped)) !== null && results.length < 30) {
-    pushMatch(match[1]);
+  return results;
+}
+
+function extractInlineEmbedUrls(scriptText: string, baseUrl: string): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const blobs = [unescapeScriptString(scriptText), ...decodeObfuscatedPayloads(scriptText).map(unescapeScriptString)];
+
+  const pushEmbed = (raw: string) => {
+    const resolved = resolveSafeUrl(raw, baseUrl);
+    if (!resolved) return;
+    const normalized = toKnownEmbedUrl(resolved) ?? resolved;
+    if (seen.has(normalized)) return;
+    if (!isLikelyVideoIframe(normalized)) return;
+    seen.add(normalized);
+    results.push(normalized);
+  };
+
+  for (const blob of blobs) {
+    // <iframe src="..."> inside JS/atob strings
+    const iframeRe = /<iframe[^>]+(?:src|data-src)\s*=\s*["']([^"']+)["']/gi;
+    let m: RegExpExecArray | null;
+    while ((m = iframeRe.exec(blob)) !== null && results.length < 20) {
+      pushEmbed(m[1]);
+    }
+    // Explicit embed/player/iframe keys in inline JS objects
+    const keyRe = /["']?(?:embed_?url|iframe_?(?:url|src)|player_?url|video_?embed)["']?\s*[:=]\s*["']((?:https?:)?\/\/[^"'\s<>\\]+|\/(?:embed|player)[^"'\s<>\\]+)["']/gi;
+    while ((m = keyRe.exec(blob)) !== null && results.length < 20) {
+      pushEmbed(m[1]);
+    }
+    // Known video embed URLs anywhere inside script blobs
+    const knownRe = /(https?:\/\/[^"'\s<>()\\]*(?:youtube\.com\/embed|youtube-nocookie\.com\/embed|player\.vimeo\.com\/video|dailymotion\.com\/embed|archive\.org\/embed|streamable\.com\/e\/|rumble\.com\/embed|ok\.ru\/videoembed|vk\.com\/video_ext)[^"'\s<>()\\]*)/gi;
+    while ((m = knownRe.exec(blob)) !== null && results.length < 20) {
+      pushEmbed(m[1]);
+    }
   }
 
   return results;
@@ -2145,7 +2253,7 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
     const direct = resolveSafeUrl(v.attr('src') || v.attr('data-src'), baseUrl);
     if (direct) {
       const isHls = HLS_RE.test(direct);
-      addCandidate({ mediaUrl: direct, isHls, downloadable: !isHls, label: isHls ? 'HLS stream' : 'Direct video' });
+      addCandidate({ mediaUrl: direct, isHls, downloadable: true, label: isHls ? 'HLS stream' : 'Direct video' });
     }
     v.find('source').each((__, sEl) => {
       const src = resolveSafeUrl($(sEl).attr('src') || $(sEl).attr('data-src'), baseUrl);
@@ -2155,7 +2263,7 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
       addCandidate({
         mediaUrl: src,
         isHls,
-        downloadable: !isHls,
+        downloadable: true,
         label: $(sEl).attr('label') || $(sEl).attr('res') || (isHls ? 'HLS stream' : 'Direct video'),
       });
     });
@@ -2171,13 +2279,13 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
         const typeVal = String(obj['@type'] ?? '').toLowerCase();
         if (!typeVal.includes('videoobject') && typeVal !== 'movie' && typeVal !== 'tvepisode') return;
         const cUrl = resolveSafeUrl(typeof obj.contentUrl === 'string' ? obj.contentUrl : undefined, baseUrl);
-        if (cUrl) {
+        if (cUrl && !/\.mpd(\?|#|$)/i.test(cUrl)) {
           const isHls = HLS_RE.test(cUrl);
-          addCandidate({ mediaUrl: cUrl, isHls, downloadable: !isHls, label: isHls ? 'HLS stream' : 'Direct video' });
+          addCandidate({ mediaUrl: cUrl, isHls, downloadable: true, label: isHls ? 'HLS stream' : 'Direct video' });
         }
         const eUrl = resolveSafeUrl(typeof obj.embedUrl === 'string' ? obj.embedUrl : undefined, baseUrl);
         if (eUrl) {
-          addCandidate({ embedUrl: eUrl, downloadable: false, label: 'Embedded player' });
+          addCandidate({ embedUrl: toKnownEmbedUrl(eUrl) ?? eUrl, downloadable: false, label: 'Embedded player' });
         }
       });
     } catch {
@@ -2185,17 +2293,25 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
     }
   });
 
-  // 3. Inline <script> direct .mp4 / .m3u8 URLs
+  // 3. Inline <script> direct .mp4 / .m3u8 URLs, obfuscated atob()/URI payloads, AND embed/player URLs
   $('script:not([src])').each((_, el) => {
     const content = $(el).html() || '';
-    if (content.length > 400000) return;
+    if (content.length > 1200000) return;
     const found = extractInlineMediaUrls(content, baseUrl);
     for (const f of found) {
       addCandidate({
         mediaUrl: f.url,
         isHls: f.isHls,
-        downloadable: !f.isHls,
+        downloadable: true,
         label: f.isHls ? 'HLS stream' : 'Direct video',
+      });
+    }
+    const foundEmbeds = extractInlineEmbedUrls(content, baseUrl);
+    for (const eUrl of foundEmbeds) {
+      addCandidate({
+        embedUrl: eUrl,
+        downloadable: false,
+        label: KNOWN_EMBED_HOST_RE.test(eUrl) ? 'Embedded player' : 'Server player',
       });
     }
   });
@@ -2203,16 +2319,16 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
   // 4. Structured JS/SSR JSON blobs (__NEXT_DATA__, application/json, window.__INITIAL_STATE__, etc.)
   extractStructuredScriptVideos($, baseUrl, thumbnail ?? '', rawTitle || '', (item) => {
     if (item.kind !== 'video') return;
-    if (item.mediaUrl && (VIDEO_EXT_RE.test(item.mediaUrl) || HLS_RE.test(item.mediaUrl))) {
+    if (item.mediaUrl && (VIDEO_EXT_RE.test(item.mediaUrl) || HLS_RE.test(item.mediaUrl)) && !/\.mpd(\?|#|$)/i.test(item.mediaUrl)) {
       const isHls = Boolean(item.isHls || HLS_RE.test(item.mediaUrl));
       addCandidate({
         mediaUrl: item.mediaUrl,
         isHls,
-        downloadable: !isHls && /\.(mp4|webm)(\?|#|$)/i.test(item.mediaUrl),
+        downloadable: true,
         label: isHls ? 'HLS stream' : 'Direct video',
       });
     } else if (item.embedUrl) {
-      addCandidate({ embedUrl: item.embedUrl, downloadable: false, label: 'Embedded player' });
+      addCandidate({ embedUrl: toKnownEmbedUrl(item.embedUrl) ?? item.embedUrl, downloadable: false, label: 'Embedded player' });
     }
   });
 
@@ -2224,7 +2340,7 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
     addCandidate({
       mediaUrl: href,
       isHls,
-      downloadable: !isHls && /\.(mp4|webm)(\?|#|$)/i.test(href),
+      downloadable: true,
       label: isHls ? 'HLS stream' : 'Direct video',
     });
   });
@@ -2238,12 +2354,12 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
     baseUrl
   );
   if (metaVideo) {
-    const isDirect = VIDEO_EXT_RE.test(metaVideo);
+    const isDirect = VIDEO_EXT_RE.test(metaVideo) && !/\.mpd(\?|#|$)/i.test(metaVideo);
     const isHls = HLS_RE.test(metaVideo);
     if (isDirect) {
-      addCandidate({ mediaUrl: metaVideo, isHls, downloadable: !isHls, label: isHls ? 'HLS stream' : 'Direct video' });
+      addCandidate({ mediaUrl: metaVideo, isHls, downloadable: true, label: isHls ? 'HLS stream' : 'Direct video' });
     } else {
-      addCandidate({ embedUrl: metaVideo, downloadable: false, label: 'Embedded player' });
+      addCandidate({ embedUrl: toKnownEmbedUrl(metaVideo) ?? metaVideo, downloadable: false, label: 'Embedded player' });
     }
   }
 
@@ -2255,62 +2371,99 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
       frame.attr('data-src') ||
       frame.attr('data-lazy-src') ||
       frame.attr('data-litespeed-src') ||
-      frame.attr('data-original');
+      frame.attr('data-original') ||
+      frame.attr('data-embed');
     const embedUrl = resolveSafeUrl(raw, baseUrl);
     if (!embedUrl) return;
     if (!isLikelyVideoIframe(embedUrl, frame.attr('width'), frame.attr('height'))) return;
     addCandidate({
-      embedUrl,
+      embedUrl: toKnownEmbedUrl(embedUrl) ?? embedUrl,
       downloadable: false,
       label: KNOWN_EMBED_HOST_RE.test(embedUrl) ? 'Embedded player' : 'External player',
     });
   });
 
-  // 7. Player server-switcher buttons / data-* stream containers (common on anime & streaming sites)
+  // 7. Player server-switcher buttons / data-* stream containers (including base64-encoded values)
   $(
-    '[data-embed], [data-iframe], [data-player], [data-video-url], [data-server-url], [data-hls], [data-m3u8], [data-mp4], [data-stream], [data-file], .player-option[data-src], .server[data-src]'
+    '[data-embed], [data-iframe], [data-player], [data-video-url], [data-video], [data-server-url], [data-server], [data-hls], [data-m3u8], [data-mp4], [data-stream], [data-file], [data-url], [data-link], [data-play], .player-option[data-src], .server[data-src], .server-item[data-src], .btn-play[data-src]'
   ).each((_, el) => {
     const node = $(el);
-    const raw =
-      node.attr('data-embed') ||
-      node.attr('data-iframe') ||
-      node.attr('data-player') ||
-      node.attr('data-video-url') ||
-      node.attr('data-server-url') ||
-      node.attr('data-hls') ||
-      node.attr('data-m3u8') ||
-      node.attr('data-mp4') ||
-      node.attr('data-stream') ||
-      node.attr('data-file') ||
-      node.attr('data-src');
-    const targetUrl = resolveSafeUrl(raw, baseUrl);
-    if (!targetUrl) return;
-    if (VIDEO_EXT_RE.test(targetUrl)) {
-      const isHls = HLS_RE.test(targetUrl);
-      addCandidate({
-        mediaUrl: targetUrl,
-        isHls,
-        downloadable: !isHls && /\.(mp4|webm)(\?|#|$)/i.test(targetUrl),
-        label: cleanText(node.text()) || (isHls ? 'HLS stream' : 'Direct video'),
-      });
-    } else if (!SKIP_IFRAME_RE.test(targetUrl)) {
-      addCandidate({ embedUrl: targetUrl, downloadable: false, label: cleanText(node.text()) || 'Server player' });
+    const rawCandidates = [
+      node.attr('data-embed'),
+      node.attr('data-iframe'),
+      node.attr('data-player'),
+      node.attr('data-video-url'),
+      node.attr('data-video'),
+      node.attr('data-server-url'),
+      node.attr('data-hls'),
+      node.attr('data-m3u8'),
+      node.attr('data-mp4'),
+      node.attr('data-stream'),
+      node.attr('data-file'),
+      node.attr('data-play'),
+      node.attr('data-url'),
+      node.attr('data-link'),
+      node.attr('data-src'),
+    ];
+    for (const raw of rawCandidates) {
+      if (!raw) continue;
+      const decoded = tryDecodeBase64Attribute(raw);
+      if (decoded) {
+        for (const f of extractInlineMediaUrls(decoded, baseUrl)) {
+          addCandidate({
+            mediaUrl: f.url,
+            isHls: f.isHls,
+            downloadable: true,
+            label: cleanText(node.text()) || (f.isHls ? 'HLS stream' : 'Direct video'),
+          });
+        }
+        for (const eUrl of extractInlineEmbedUrls(decoded, baseUrl)) {
+          addCandidate({ embedUrl: eUrl, downloadable: false, label: cleanText(node.text()) || 'Server player' });
+        }
+      }
+      const targetUrl = resolveSafeUrl(decoded ?? raw, baseUrl);
+      if (!targetUrl || /\/(ads?|preroll|pixel)\//i.test(targetUrl)) continue;
+      if (VIDEO_EXT_RE.test(targetUrl) && !/\.mpd(\?|#|$)/i.test(targetUrl)) {
+        const isHls = HLS_RE.test(targetUrl);
+        addCandidate({
+          mediaUrl: targetUrl,
+          isHls,
+          downloadable: true,
+          label: cleanText(node.text()) || (isHls ? 'HLS stream' : 'Direct video'),
+        });
+      } else if (!SKIP_IFRAME_RE.test(targetUrl) && isLikelyVideoIframe(targetUrl)) {
+        addCandidate({
+          embedUrl: toKnownEmbedUrl(targetUrl) ?? targetUrl,
+          downloadable: false,
+          label: cleanText(node.text()) || 'Server player',
+        });
+      }
     }
   });
 
-  // 7b. Direct <a href="...mp4|.webm|.m4v|.mov|.mkv|.ogv|.m3u8"> video links (fixes Wikimedia Commons, Blender, index pages)
+  // 7b. Direct <a href="...mp4|.webm|.m4v|.mov|.mkv|.ogv|.m3u8"> video links AND known embed/video host links
   $('a[href]').each((_, el) => {
     const a = $(el);
     const href = resolveSafeUrl(a.attr('href'), baseUrl);
     if (!href) return;
-    if (!isDirectVideoUrl(href)) return;
-    const isHls = HLS_RE.test(href);
-    addCandidate({
-      mediaUrl: href,
-      isHls,
-      downloadable: true,
-      label: cleanText(a.text()) || (isHls ? 'HLS stream' : 'Direct video'),
-    });
+    if (isDirectVideoUrl(href)) {
+      const isHls = HLS_RE.test(href);
+      addCandidate({
+        mediaUrl: href,
+        isHls,
+        downloadable: true,
+        label: cleanText(a.text()) || (isHls ? 'HLS stream' : 'Direct video'),
+      });
+      return;
+    }
+    const knownLinkEmbed = toKnownEmbedUrl(href);
+    if (knownLinkEmbed && !SKIP_IFRAME_RE.test(knownLinkEmbed)) {
+      addCandidate({
+        embedUrl: knownLinkEmbed,
+        downloadable: false,
+        label: cleanText(a.text()) || 'Embedded player',
+      });
+    }
   });
 
   // Extract seasons, episodes, linked season pages, related videos, and year
@@ -2344,9 +2497,10 @@ export function resolveVideoFromHtml(html: string, baseUrl: string, status = 200
     };
   }
 
-  // Prefer direct MP4/WebM first, then HLS .m3u8, then known embed host, then other likely video iframe
+  // Prefer direct MP4/WebM first, then HLS .m3u8, then known embed host, then other likely video iframe (.mpd last)
   candidates.sort((a, b) => {
     const score = (c: (typeof candidates)[number]) => {
+      if (c.mediaUrl && /\.mpd(\?|#|$)/i.test(c.mediaUrl)) return 0;
       if (c.mediaUrl && !c.isHls) return 4;
       if (c.mediaUrl && c.isHls) return 3;
       if (c.embedUrl && KNOWN_EMBED_HOST_RE.test(c.embedUrl)) return 2;

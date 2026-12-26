@@ -25,7 +25,7 @@ export function DownloadsView({
       <header className="space-y-0.5">
         <h1 className="text-[22px] font-bold tracking-tight text-[#F5F5F7]">Downloads</h1>
         <p className="text-xs sm:text-sm text-[#8E909C]">
-          Only direct files openly offered by the source appear here. Protected or embedded streams cannot be downloaded.
+          Direct videos and unencrypted streams appear here. Tap Save again if your phone did not start saving.
         </p>
       </header>
 
@@ -34,18 +34,29 @@ export function DownloadsView({
           <Download className="w-8 h-8 text-[#8E909C] mx-auto mb-1 opacity-70" />
           <h2 className="text-base font-semibold text-[#F5F5F7]">No downloads yet</h2>
           <p className="text-sm text-[#9B9CA6] max-w-sm mx-auto">
-            Open a photo or direct video and choose Download to save it with progress, pause, and resume controls.
+            Open a photo or video and tap Download to save it directly to your phone.
           </p>
         </div>
       ) : (
         <div className="space-y-2.5">
           {downloads.map((entry) => {
-            const pct =
-              entry.totalBytes > 0
-                ? Math.min(100, Math.round((entry.receivedBytes / entry.totalBytes) * 100))
-                : entry.status === 'completed'
-                  ? 100
-                  : 0;
+            const hasKnownSize = entry.totalBytes > 0;
+            const pct = hasKnownSize
+              ? Math.min(100, Math.round((entry.receivedBytes / entry.totalBytes) * 100))
+              : entry.status === 'completed'
+                ? 100
+                : 0;
+            const statusText =
+              entry.status === 'completed'
+                ? hasKnownSize
+                  ? 'Ready'
+                  : 'Started'
+                : entry.status === 'paused'
+                  ? 'Paused'
+                  : entry.status === 'error'
+                    ? 'Failed'
+                    : 'Downloading';
+            const saveLabel = hasKnownSize ? 'Save' : 'Save again';
 
             return (
               <div
@@ -74,15 +85,21 @@ export function DownloadsView({
                         {entry.title}
                       </h2>
                       <p className="text-[11px] sm:text-xs text-[#8E909C] mt-0.5 tabular-nums truncate">
-                        {entry.status === 'completed' ? 'Completed' : entry.status === 'paused' ? 'Paused' : entry.status === 'error' ? 'Failed' : 'Downloading'} ·{' '}
-                        {entry.totalBytes > 0
-                          ? `${formatBytes(entry.receivedBytes)} / ${formatBytes(entry.totalBytes)}`
-                          : formatBytes(entry.receivedBytes)}
+                        {statusText}
+                        {hasKnownSize
+                          ? ` · ${formatBytes(entry.totalBytes)}`
+                          : entry.receivedBytes > 0
+                            ? ` · ${formatBytes(entry.receivedBytes)}`
+                            : entry.status === 'completed'
+                              ? ' · Saved to browser'
+                              : ''}
                       </p>
                     </div>
-                    <span className="text-[11px] sm:text-xs font-medium text-[#9DCBFF] tabular-nums shrink-0">
-                      {pct}%
-                    </span>
+                    {(hasKnownSize || entry.status === 'downloading') && (
+                      <span className="text-[11px] sm:text-xs font-medium text-[#3DDC97] tabular-nums shrink-0">
+                        {pct}%
+                      </span>
+                    )}
                   </div>
 
                   <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
@@ -92,9 +109,9 @@ export function DownloadsView({
                           ? 'bg-red-400'
                           : entry.status === 'paused'
                             ? 'bg-amber-300'
-                            : 'bg-[#7AB8FF]'
+                            : 'bg-[#3DDC97]'
                       }`}
-                      style={{ width: `${pct}%` }}
+                      style={{ width: `${entry.status === 'completed' ? 100 : pct}%` }}
                     />
                   </div>
 
@@ -119,11 +136,11 @@ export function DownloadsView({
                       <button
                         type="button"
                         onClick={() => onResume(entry.id)}
-                        aria-label={`Resume download ${entry.title}`}
+                        aria-label={`Retry download ${entry.title}`}
                         className="h-8 px-3 rounded-full bg-white text-[#09090B] hover:bg-neutral-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                       >
                         <Play className="w-3 h-3 fill-current" />
-                        <span>Resume</span>
+                        <span>{entry.status === 'error' ? 'Retry' : 'Resume'}</span>
                       </button>
                     )}
 
@@ -131,13 +148,14 @@ export function DownloadsView({
                       <a
                         href={resolveMediaSrc(entry.url, true, entry.filename, entry.referer)}
                         download={entry.filename}
+                        rel="noopener"
                         onClick={() => {
                           if (hasBlob(entry.id)) onSaveToDevice(entry.id);
                         }}
                         className="h-8 px-3 rounded-full bg-[#3DDC97] text-[#08110C] hover:bg-[#32c686] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                       >
                         <Download className="w-3 h-3" />
-                        <span>Save</span>
+                        <span>{saveLabel}</span>
                       </a>
                     )}
 
@@ -169,11 +187,11 @@ export function DownloadsView({
                     <button
                       type="button"
                       onClick={() => onResume(entry.id)}
-                      aria-label={`Resume download ${entry.title}`}
+                      aria-label={`Retry download ${entry.title}`}
                       className="h-9 px-3 rounded-full bg-white text-[#09090B] hover:bg-neutral-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5 fill-current" />
-                      <span>Resume</span>
+                      <span>{entry.status === 'error' ? 'Retry' : 'Resume'}</span>
                     </button>
                   )}
 
@@ -181,13 +199,14 @@ export function DownloadsView({
                     <a
                       href={resolveMediaSrc(entry.url, true, entry.filename, entry.referer)}
                       download={entry.filename}
+                      rel="noopener"
                       onClick={() => {
                         if (hasBlob(entry.id)) onSaveToDevice(entry.id);
                       }}
                       className="h-9 px-3 rounded-full bg-[#3DDC97] text-[#08110C] hover:bg-[#32c686] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Save</span>
+                      <span>{saveLabel}</span>
                     </a>
                   )}
 

@@ -129,7 +129,10 @@ export async function resolveStreamWithCache(
     const res = await fetch('/api/resolve-video', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pageUrl: key }),
+      body: JSON.stringify({
+        pageUrl: key,
+        forceRefresh: Boolean(options?.forceRefresh),
+      }),
       signal: options?.signal,
     });
     let data: Omit<CachedResolvedStream, 'cachedAt'>;

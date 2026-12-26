@@ -16,13 +16,14 @@ import {
   Maximize,
   MessageSquareText,
   Minimize,
-  Minimize2,
   Palette,
   Pause,
+  PictureInPicture2,
   Play,
   RotateCcw,
   RotateCw,
   Scan,
+  Settings,
   SkipForward,
   Sun,
   Unlock,
@@ -315,6 +316,8 @@ export function VideoPlayerModal({
 
   const [triedResolveOnError, setTriedResolveOnError] = useState(false);
   const [useProxyFallback, setUseProxyFallback] = useState(false);
+  const [useDirectFallback, setUseDirectFallback] = useState(false);
+  const [resolvingStage, setResolvingStage] = useState(0);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [autoplayBlockedMuted, setAutoplayBlockedMuted] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -355,6 +358,8 @@ export function VideoPlayerModal({
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showLangMenu, setShowLangMenu] = useState(false);
   const [showQualityMenu, setShowQualityMenu] = useState(false);
+  const [showSettingsMenu, setShowSettingsMenu] = useState(false);
+  const [showVolumeSlider, setShowVolumeSlider] = useState(false);
   const [hlsQualities, setHlsQualities] = useState<QualityOption[]>([]);
   const [selectedHlsQuality, setSelectedHlsQuality] = useState<number>(-1);
   const [hlsAudioTracks, setHlsAudioTracks] = useState<AudioTrackOption[]>([]);
@@ -402,23 +407,14 @@ export function VideoPlayerModal({
     /^https:\/\/(commondatastorage\.googleapis\.com|www\.w3schools\.com|samplelib\.com|upload\.wikimedia\.org|archive\.org|test-streams\.mux\.dev)\//i.test(
       rawPlaybackUrl
     );
+  // Only force proxy upfront for HLS playlists on non-CORS-open hosts (plain MP4/WebM/MKV play directly cross-origin without CORS!).
   const needsCrossOriginProxy =
     !isEmbed &&
     !item.isLocalSample &&
     !item.isLocalFile &&
     /^https?:\/\//i.test(rawPlaybackUrl) &&
     !isKnownCorsOpenHost &&
-    (isCandidateHls ||
-      Boolean(
-        resolvedReferer &&
-          (() => {
-            try {
-              return new URL(resolvedReferer).origin !== new URL(rawPlaybackUrl).origin;
-            } catch {
-              return false;
-            }
-          })()
-      ));
+    isCandidateHls;
   const canTryDirect =
     !isEmbed &&
     !item.isLocalSample &&
@@ -426,17 +422,26 @@ export function VideoPlayerModal({
     /^https?:\/\//i.test(rawPlaybackUrl) &&
     !isMixedContentHttp &&
     !needsCrossOriginProxy;
+  const canFallbackDirectFromProxy =
+    !isEmbed &&
+    !item.isLocalSample &&
+    !item.isLocalFile &&
+    /^https?:\/\//i.test(rawPlaybackUrl) &&
+    !isMixedContentHttp &&
+    needsCrossOriginProxy;
   const isUsingProxy =
     !isEmbed &&
     !item.isLocalSample &&
     !item.isLocalFile &&
     /^https?:\/\//i.test(rawPlaybackUrl) &&
-    (isMixedContentHttp || needsCrossOriginProxy || useProxyFallback);
+    (isMixedContentHttp ||
+      (needsCrossOriginProxy && !useDirectFallback) ||
+      useProxyFallback);
   const playbackUrl = isEmbed
     ? rawPlaybackUrl
-    : canTryDirect && !useProxyFallback
-      ? rawPlaybackUrl
-      : resolveMediaSrc(rawPlaybackUrl, false, undefined, resolvedReferer);
+    : isUsingProxy
+      ? resolveMediaSrc(rawPlaybackUrl, false, undefined, resolvedReferer)
+      : rawPlaybackUrl;
 
   const isMini = sizeMode === 'mini';
   const isFullscreen = sizeMode === 'fullscreen';
@@ -462,6 +467,7 @@ export function VideoPlayerModal({
     setActiveEpisodeId(item.id);
     setCandidateIndex(0);
     setUseProxyFallback(false);
+    setUseDirectFallback(false);
     setTriedResolveOnError(false);
     setError(null);
     setAutoplayBlocked(false);
@@ -571,22 +577,25 @@ export function VideoPlayerModal({
   }, []);
 
   const resolveWatchPage = useCallback(
-    async (pageUrl: string, forceRefresh = false) => {
+    async (pageUrl: string, forceRefresh = false, autoAttempt = 0) => {
       if (resolveAbortRef.current) resolveAbortRef.current.abort();
       const controller = new AbortController();
       resolveAbortRef.current = controller;
-      const timer = window.setTimeout(() => controller.abort(), 15000);
+      const timer = window.setTimeout(() => controller.abort(), 60000);
 
       setResolving(true);
+      setResolvingStage(autoAttempt > 0 ? 3 : 0);
       setError(null);
       setBuffering(false);
       setAutoplayBlocked(false);
 
       try {
         const data = await resolveStreamWithCache(pageUrl, {
-          forceRefresh,
+          forceRefresh: forceRefresh || autoAttempt > 0,
           signal: controller.signal,
         });
+
+        if (controller.signal.aborted) return;
 
         setActivePageUrl(pageUrl);
         if (data.year) setResolvedYear(data.year);
@@ -604,6 +613,14 @@ export function VideoPlayerModal({
           setEpisodesReason(undefined);
         }
         if (!data.ok) {
+          // If not explicitly blocked/DRM, automatically run 1 extra deep search before showing Retry
+          const isExplicitlyBlocked = /blocked|protected|drm|login|paywall|captcha|verification|episodes\./i.test(
+            data.reason || ''
+          );
+          if (autoAttempt < 1 && !isExplicitlyBlocked && resolveAbortRef.current === controller) {
+            window.clearTimeout(timer);
+            return await resolveWatchPage(pageUrl, true, autoAttempt + 1);
+          }
           setError(data.reason || 'Could not find a playable video stream on this page.');
           return;
         }
@@ -618,19 +635,39 @@ export function VideoPlayerModal({
           setActiveSubLang(settings.defaultSubtitleLang || data.subtitles[0].lang);
         }
       } catch (err) {
+        if (resolveAbortRef.current !== controller) return;
+        // Automatically retry once on transient timeout/network error before showing Retry button
+        if (autoAttempt < 1) {
+          window.clearTimeout(timer);
+          return await resolveWatchPage(pageUrl, true, autoAttempt + 1);
+        }
         if ((err as Error)?.name === 'AbortError') {
-          setError('Loading this video timed out. Check your connection and tap Retry.');
+          setError('Deep search timed out after trying backup sources. Check your connection and tap Retry.');
         } else {
-          setError('Could not resolve this video. Check your internet connection and tap Retry.');
+          setError('Could not resolve this video after multiple checks. Tap Retry to search again.');
         }
       } finally {
         window.clearTimeout(timer);
-        if (resolveAbortRef.current === controller) resolveAbortRef.current = null;
-        setResolving(false);
+        if (resolveAbortRef.current === controller) {
+          resolveAbortRef.current = null;
+          setResolving(false);
+        }
       }
     },
     [settings.defaultSubtitleLang]
   );
+
+  // Advance friendly deep-search progress label while resolving
+  useEffect(() => {
+    if (!resolving) {
+      setResolvingStage(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setResolvingStage((s) => (s < 3 ? s + 1 : 3));
+    }, 3500);
+    return () => window.clearInterval(id);
+  }, [resolving]);
 
   // Trigger watch-page resolution when current item requires resolving
   useEffect(() => {
@@ -650,13 +687,21 @@ export function VideoPlayerModal({
   const tryFallbackOrError = useCallback(
     (message: string) => {
       setBuffering(false);
+      // Direct failed -> try server proxy (handles CORS / Referer hotlink protection / mixed content)
       if (canTryDirect && !useProxyFallback) {
         setUseProxyFallback(true);
         setError(null);
         return;
       }
+      // Proxy failed (e.g. CDN blocks datacenter IP) -> try direct URL from user's own device
+      if (canFallbackDirectFromProxy && !useDirectFallback) {
+        setUseDirectFallback(true);
+        setError(null);
+        return;
+      }
       if (candidateIndex + 1 < candidates.length) {
         setUseProxyFallback(false);
+        setUseDirectFallback(false);
         setCandidateIndex((prev) => prev + 1);
         setError(null);
         return;
@@ -671,27 +716,43 @@ export function VideoPlayerModal({
       ) {
         setTriedResolveOnError(true);
         setUseProxyFallback(false);
+        setUseDirectFallback(false);
         resolveWatchPage(activePageUrl, true);
         return;
       }
       setError(message);
     },
-    [canTryDirect, useProxyFallback, candidateIndex, candidates.length, triedResolveOnError, item.isLocalSample, item.isLocalFile, activePageUrl, rawPlaybackUrl, resolveWatchPage]
+    [
+      canTryDirect,
+      useProxyFallback,
+      canFallbackDirectFromProxy,
+      useDirectFallback,
+      candidateIndex,
+      candidates.length,
+      triedResolveOnError,
+      item.isLocalSample,
+      item.isLocalFile,
+      activePageUrl,
+      rawPlaybackUrl,
+      resolveWatchPage,
+    ]
   );
 
   useEffect(() => {
     tryFallbackOrErrorRef.current = tryFallbackOrError;
   }, [tryFallbackOrError]);
 
+  const anyMenuOpen = showSpeedMenu || showLangMenu || showQualityMenu || showSettingsMenu;
+
   const resetHideTimer = useCallback(() => {
     setControlsVisible(true);
     if (controlsTimerRef.current) window.clearTimeout(controlsTimerRef.current);
-    if (playing && !showSpeedMenu && !showLangMenu && !showQualityMenu && !isMini && !isEmbed) {
+    if (playing && !anyMenuOpen && !showVolumeSlider && !isMini && !isEmbed) {
       controlsTimerRef.current = window.setTimeout(() => {
         setControlsVisible(false);
       }, 3000);
     }
-  }, [playing, showSpeedMenu, showLangMenu, showQualityMenu, isMini, isEmbed]);
+  }, [playing, anyMenuOpen, showVolumeSlider, isMini, isEmbed]);
 
   useEffect(() => {
     resetHideTimer();
@@ -796,22 +857,23 @@ export function VideoPlayerModal({
       }
     };
 
+    // Wait 12s before falling back to proxy so healthy slow/large direct videos are never aborted mid-buffer
     let fastProxyTimerId: number | null =
       canTryDirect && !useProxyFallback
         ? window.setTimeout(() => {
             if (!cancelled && video.readyState < 2 && video.paused && !wasAutoplayBlocked) {
               setUseProxyFallback(true);
             }
-          }, 2200)
+          }, 12000)
         : null;
 
     let loadTimeoutId: number | null = window.setTimeout(() => {
       if (video.readyState < 2 && video.paused && !wasAutoplayBlocked) {
         tryFallbackOrErrorRef.current(
-          'Loading timed out after 15 seconds. Check the stream or tap Retry.'
+          'Loading timed out after 45 seconds. Check the stream or tap Retry.'
         );
       }
-    }, 15000);
+    }, 45000);
 
     const clearLoadTimeout = () => {
       if (fastProxyTimerId !== null) {
@@ -833,16 +895,16 @@ export function VideoPlayerModal({
         abrEwmaDefaultEstimate: 1_200_000,
         capLevelToPlayerSize: true,
         maxBufferLength: 12,
-        maxMaxBufferLength: 28,
-        maxBufferSize: 40_000_000,
+        maxMaxBufferLength: 30,
+        maxBufferSize: 45_000_000,
         startFragPrefetch: true,
         backBufferLength: 15,
-        manifestLoadingTimeOut: 6000,
-        manifestLoadingMaxRetry: 1,
-        levelLoadingTimeOut: 6000,
-        levelLoadingMaxRetry: 1,
-        fragLoadingTimeOut: 9000,
-        fragLoadingMaxRetry: 2,
+        manifestLoadingTimeOut: 20000,
+        manifestLoadingMaxRetry: 4,
+        levelLoadingTimeOut: 20000,
+        levelLoadingMaxRetry: 4,
+        fragLoadingTimeOut: 25000,
+        fragLoadingMaxRetry: 4,
       });
       hlsRef.current = hls;
       hls.loadSource(playbackUrl);
@@ -878,13 +940,13 @@ export function VideoPlayerModal({
         if (
           data.type === Hls.ErrorTypes.NETWORK_ERROR &&
           !isCorsOrAuthBlock &&
-          hlsRecoveryRef.current.network < 1
+          hlsRecoveryRef.current.network < 2
         ) {
           hlsRecoveryRef.current.network += 1;
           hls.startLoad();
           return;
         }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsRecoveryRef.current.media < 1) {
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsRecoveryRef.current.media < 2) {
           hlsRecoveryRef.current.media += 1;
           hls.recoverMediaError();
           return;
@@ -990,9 +1052,27 @@ export function VideoPlayerModal({
     };
   }, [activeSubLang, subtitles, isMini, playbackUrl, subDelay]);
 
-  // Clean up gesture timers on unmount
+  // Clean up gesture timers & reset stuck 2x speed on unmount / app backgrounding
   useEffect(() => {
+    const resetHoldSpeed = () => {
+      if (holdTimerRef.current) {
+        window.clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      if (dragSeekRef.current?.mode === 'hold2x') {
+        dragSeekRef.current = null;
+      }
+      if (videoRef.current) videoRef.current.playbackRate = speedRef.current || 1;
+      setHoldSpeedActive(false);
+    };
+    const onVisibility = () => {
+      if (document.hidden) resetHoldSpeed();
+    };
+    window.addEventListener('blur', resetHoldSpeed);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      window.removeEventListener('blur', resetHoldSpeed);
+      document.removeEventListener('visibilitychange', onVisibility);
       if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
       if (gestureHudTimerRef.current) window.clearTimeout(gestureHudTimerRef.current);
       if (doubleTapTimerRef.current) window.clearTimeout(doubleTapTimerRef.current);
@@ -1002,7 +1082,7 @@ export function VideoPlayerModal({
   }, []);
 
   // Enter / exit fullscreen cleanly WITHOUT remounting <video> or <iframe>
-  const exitFullscreen = useCallback(async () => {
+  const exitFullscreen = useCallback(async (targetMode: PlayerSizeMode = 'normal') => {
     manualFsRef.current = false;
     userExitedAutoFsRef.current = isLandscapeViewport();
     setLocked(false);
@@ -1010,6 +1090,9 @@ export function VideoPlayerModal({
     setShowSpeedMenu(false);
     setShowLangMenu(false);
     setShowQualityMenu(false);
+    setShowSettingsMenu(false);
+    setShowVolumeSlider(false);
+    setSizeMode(targetMode);
     const doc = document as WebkitDocument;
     if (doc.fullscreenElement || doc.webkitFullscreenElement) {
       try {
@@ -1025,7 +1108,6 @@ export function VideoPlayerModal({
     } catch {
       // ignore
     }
-    setSizeMode('normal');
     resetHideTimer();
   }, [resetHideTimer]);
 
@@ -1182,10 +1264,13 @@ export function VideoPlayerModal({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (showSpeedMenu || showLangMenu || showQualityMenu) {
+        if (anyMenuOpen || showVolumeSlider) {
           setShowSpeedMenu(false);
           setShowLangMenu(false);
           setShowQualityMenu(false);
+          setShowSettingsMenu(false);
+          setShowVolumeSlider(false);
+          setLangDrawerSection('none');
           return;
         }
         handleBack();
@@ -1208,7 +1293,7 @@ export function VideoPlayerModal({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isEmbed, resolving, locked, showSpeedMenu, showLangMenu, showQualityMenu, isFullscreen, handleBack, enterFullscreen, exitFullscreen]);
+  }, [isEmbed, resolving, locked, anyMenuOpen, showVolumeSlider, isFullscreen, handleBack, enterFullscreen, exitFullscreen]);
 
   // Save playback progress cleanly on unmount
   useEffect(() => {
@@ -1269,6 +1354,7 @@ export function VideoPlayerModal({
       setSelectedHlsQuality(level);
     } else if (opt !== 'auto' && candidates[opt.index]) {
       setUseProxyFallback(false);
+      setUseDirectFallback(false);
       setCandidateIndex(opt.index);
     }
     setShowQualityMenu(false);
@@ -1282,6 +1368,48 @@ export function VideoPlayerModal({
     }
     setShowLangMenu(false);
     resetHideTimer();
+  };
+
+  const handleVolumeChange = (raw: number) => {
+    const next = clamp(raw, 0, 1);
+    setVolume(next);
+    if (videoRef.current) {
+      videoRef.current.volume = next;
+      videoRef.current.muted = next === 0;
+    }
+    mutedRef.current = next === 0;
+    setMuted(next === 0);
+    if (next > 0) setAutoplayBlockedMuted(false);
+    resetHideTimer();
+  };
+
+  const toggleMute = () => {
+    const v = videoRef.current;
+    if (muted || volume === 0) {
+      const restore = volume > 0 ? volume : 1;
+      if (v) {
+        v.muted = false;
+        v.volume = restore;
+      }
+      mutedRef.current = false;
+      setMuted(false);
+      setVolume(restore);
+      setAutoplayBlockedMuted(false);
+    } else {
+      if (v) v.muted = true;
+      mutedRef.current = true;
+      setMuted(true);
+    }
+    resetHideTimer();
+  };
+
+  const closeAllMenus = () => {
+    setShowSpeedMenu(false);
+    setShowLangMenu(false);
+    setShowQualityMenu(false);
+    setShowSettingsMenu(false);
+    setShowVolumeSlider(false);
+    setLangDrawerSection('none');
   };
 
   const showGestureHudTemporarily = (kind: 'brightness' | 'volume', value: number) => {
@@ -1298,7 +1426,8 @@ export function VideoPlayerModal({
     doubleTapTimerRef.current = window.setTimeout(() => setDoubleTapIndicator(null), 650);
   };
 
-  // Rich touch gestures strictly inside player stage: hold-2x, double-tap +/-10s, horizontal seek, vertical brightness (left) / volume (right)
+  // Rich touch gestures strictly inside player stage (works in BOTH portrait & fullscreen!):
+  // hold-2x (320ms), double-tap +/-10s, horizontal seek, vertical brightness (left) / volume (right)
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isMini || isEmbed || resolving || error) return;
     if ((e.target as HTMLElement).closest('button, input, select, [data-player-control]')) return;
@@ -1313,6 +1442,12 @@ export function VideoPlayerModal({
     const effH = cssRotated ? rect.width : rect.height;
     const localX = cssRotated ? e.clientY - rect.top : e.clientX - rect.left;
     const side: 'left' | 'right' = localX < effW / 2 ? 'left' : 'right';
+
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore if browser denies capture
+    }
 
     dragSeekRef.current = {
       pointerId: e.pointerId,
@@ -1334,8 +1469,10 @@ export function VideoPlayerModal({
         drag.mode = 'hold2x';
         videoRef.current.playbackRate = 2;
         setHoldSpeedActive(true);
+        if (controlsTimerRef.current) window.clearTimeout(controlsTimerRef.current);
+        setControlsVisible(false);
       }
-    }, 420);
+    }, 320);
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1349,19 +1486,19 @@ export function VideoPlayerModal({
     if (drag.mode === 'hold2x') return;
 
     if (drag.mode === 'pending') {
-      if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy)) {
+      if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy)) {
         if (holdTimerRef.current) {
           window.clearTimeout(holdTimerRef.current);
           holdTimerRef.current = null;
         }
         drag.mode = 'seek';
-      } else if (isFullscreen && Math.abs(dy) > 18 && Math.abs(dy) > Math.abs(dx)) {
+      } else if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) {
         if (holdTimerRef.current) {
           window.clearTimeout(holdTimerRef.current);
           holdTimerRef.current = null;
         }
         drag.mode = drag.side === 'left' ? 'brightness' : 'volume';
-      } else if (Math.hypot(dx, dy) > 14 && holdTimerRef.current) {
+      } else if (Math.hypot(dx, dy) > 12 && holdTimerRef.current) {
         window.clearTimeout(holdTimerRef.current);
         holdTimerRef.current = null;
       }
@@ -1370,11 +1507,11 @@ export function VideoPlayerModal({
     if (drag.mode === 'seek' && duration > 0) {
       setSeekPreview(computeSeekTarget(drag.startTime, dx, duration, drag.width));
     } else if (drag.mode === 'brightness') {
-      const next = adjustBrightness(drag.startBrightness, dy, Math.max(180, drag.height * 0.72));
+      const next = adjustBrightness(drag.startBrightness, dy, Math.max(120, drag.height * 0.65));
       setBrightness(next);
       showGestureHudTemporarily('brightness', next);
     } else if (drag.mode === 'volume') {
-      const next = adjustVolume(drag.startVolume, dy, Math.max(180, drag.height * 0.72));
+      const next = adjustVolume(drag.startVolume, dy, Math.max(120, drag.height * 0.65));
       setVolume(next);
       if (videoRef.current) {
         videoRef.current.volume = next;
@@ -1390,6 +1527,13 @@ export function VideoPlayerModal({
     if (holdTimerRef.current) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
+    }
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
     }
     const drag = dragSeekRef.current;
     dragSeekRef.current = null;
@@ -1427,10 +1571,8 @@ export function VideoPlayerModal({
     if (pendingSingleTapRef.current) window.clearTimeout(pendingSingleTapRef.current);
     pendingSingleTapRef.current = window.setTimeout(() => {
       pendingSingleTapRef.current = null;
-      if (showSpeedMenu || showLangMenu || showQualityMenu) {
-        setShowSpeedMenu(false);
-        setShowLangMenu(false);
-        setShowQualityMenu(false);
+      if (anyMenuOpen || showVolumeSlider) {
+        closeAllMenus();
         return;
       }
       setControlsVisible((v) => {
@@ -1618,6 +1760,7 @@ export function VideoPlayerModal({
     setAutoplayBlocked(false);
     setAutoplayBlockedMuted(false);
     setUseProxyFallback(false);
+    setUseDirectFallback(false);
     if (item.isLocalSample || item.isLocalFile || (!item.needsResolve && activeCandidate?.mediaUrl) || isEmbed) {
       setIframeLoaded(false);
       setRetryNonce((n) => n + 1);
@@ -1639,7 +1782,7 @@ export function VideoPlayerModal({
 
   // Player container CSS changes ONLY — never remounts <video> or <iframe>!
   const playerWrapperClass = isMini
-    ? `fixed z-[125] w-[224px] aspect-video rounded-2xl bg-black border border-white/[0.16] shadow-[0_18px_50px_rgba(0,0,0,0.85)] overflow-hidden touch-none select-none cursor-grab active:cursor-grabbing ${
+    ? `fixed z-[125] w-[224px] aspect-video flex flex-col rounded-2xl bg-black border border-white/[0.16] shadow-[0_18px_50px_rgba(0,0,0,0.85)] overflow-hidden touch-none select-none cursor-grab active:cursor-grabbing ${
         miniPos ? '' : 'right-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom))]'
       }`
     : isFullscreen
@@ -1666,7 +1809,7 @@ export function VideoPlayerModal({
           : 'fixed inset-0 z-[120] bg-[#09090B] text-[#F5F5F7] flex flex-col h-[100dvh] w-full overflow-hidden'
       }
     >
-      {/* Embed top bar placed strictly OUTSIDE the iframe (normal portrait mode: only Back + Switch source) */}
+      {/* Embed top bar placed strictly OUTSIDE the iframe (normal portrait mode) */}
       {!isMini && !isFullscreen && isEmbed && (
         <div className="shrink-0 h-12 px-3 bg-[#09090B] border-b border-white/[0.08] flex items-center justify-between gap-2 pt-[env(safe-area-inset-top)]">
           <button
@@ -1678,18 +1821,39 @@ export function VideoPlayerModal({
             <ArrowLeft className="w-4 h-4" />
             <span>Back</span>
           </button>
-          {candidates.length > 1 && (
+          <div className="flex items-center gap-1.5 shrink-0">
+            {candidates.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setUseProxyFallback(false);
+                  setUseDirectFallback(false);
+                  setCandidateIndex((i) => (i + 1) % candidates.length);
+                }}
+                className="h-8 px-2.5 rounded-lg bg-[#14171B] border border-white/[0.12] text-xs font-medium text-[#F5F5F7] hover:bg-[#1E2329] cursor-pointer whitespace-nowrap"
+              >
+                Switch source
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                setUseProxyFallback(false);
-                setCandidateIndex((i) => (i + 1) % candidates.length);
-              }}
-              className="h-8 px-3 rounded-lg bg-[#14171B] border border-white/[0.12] text-xs font-medium text-[#F5F5F7] hover:bg-[#1E2329] cursor-pointer whitespace-nowrap"
+              onClick={() => setSizeMode('mini')}
+              aria-label="Mini player"
+              title="Mini player"
+              className="w-8 h-8 rounded-lg bg-[#14171B] border border-white/[0.12] text-[#F5F5F7] hover:bg-[#1E2329] flex items-center justify-center cursor-pointer"
             >
-              Switch source
+              <PictureInPicture2 className="w-4 h-4" />
             </button>
-          )}
+            <button
+              type="button"
+              onClick={enterFullscreen}
+              aria-label="Fullscreen"
+              title="Fullscreen"
+              className="w-8 h-8 rounded-lg bg-[#14171B] border border-white/[0.12] text-[#F5F5F7] hover:bg-[#1E2329] flex items-center justify-center cursor-pointer"
+            >
+              <Maximize className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -1706,33 +1870,59 @@ export function VideoPlayerModal({
         onPointerUp={isMini ? handleMiniPointerUp : undefined}
         onPointerCancel={isMini ? handleMiniPointerUp : undefined}
       >
-        {/* Embed fullscreen header: strictly OUTSIDE iframe, showing ONLY Exit fullscreen */}
+        {/* Embed fullscreen header: strictly OUTSIDE iframe */}
         {isFullscreen && isEmbed && (
-          <div className="shrink-0 h-11 px-3 bg-black/95 border-b border-white/[0.1] flex items-center justify-end">
-            <button
-              type="button"
-              onClick={exitFullscreen}
-              aria-label="Exit fullscreen"
-              className="h-8 px-3 rounded-lg bg-[#191C21] border border-white/[0.14] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
-            >
-              <Minimize className="w-3.5 h-3.5" />
-              <span>Exit fullscreen</span>
-            </button>
+          <div className="shrink-0 h-11 px-3 bg-black/95 border-b border-white/[0.1] flex items-center justify-between gap-2">
+            <h2 className="text-xs font-medium text-white truncate">{activeTitle}</h2>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  exitFullscreen('mini');
+                }}
+                aria-label="Mini player"
+                title="Mini player"
+                className="h-8 w-8 rounded-lg bg-[#191C21] border border-white/[0.14] text-white flex items-center justify-center cursor-pointer"
+              >
+                <PictureInPicture2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => exitFullscreen()}
+                aria-label="Exit fullscreen"
+                className="h-8 px-3 rounded-lg bg-[#191C21] border border-white/[0.14] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+              >
+                <Minimize className="w-3.5 h-3.5" />
+                <span>Exit fullscreen</span>
+              </button>
+            </div>
           </div>
         )}
 
-        {/* Video / iframe stage — never overlaps embed iframe */}
+        {/* Video / iframe stage — touch-none & contextmenu guard ensure smooth mobile swipe & hold-2x */}
         <div
-          className="relative flex-1 w-full min-h-0 bg-black overflow-hidden flex items-center justify-center"
+          className={`relative flex-1 w-full min-h-0 bg-black overflow-hidden flex items-center justify-center ${
+            !isMini && !isEmbed ? 'touch-none select-none' : ''
+          }`}
+          style={!isMini && !isEmbed ? { WebkitTouchCallout: 'none', WebkitUserSelect: 'none' } : undefined}
+          onContextMenu={!isMini && !isEmbed ? (e) => e.preventDefault() : undefined}
           onPointerDown={!isMini && !isEmbed ? handleStagePointerDown : undefined}
           onPointerMove={!isMini && !isEmbed ? handleStagePointerMove : undefined}
           onPointerUp={!isMini && !isEmbed ? handleStagePointerUp : undefined}
           onPointerCancel={!isMini && !isEmbed ? handleStagePointerUp : undefined}
         >
           {resolving ? (
-            <div className="flex flex-col items-center gap-2.5 text-[#D8DCE3]">
+            <div className="flex flex-col items-center gap-2.5 text-[#D8DCE3] px-4 text-center">
               <Loader2 className="w-7 h-7 animate-spin text-[#3DDC97]" />
-              <span className="text-xs font-medium">Loading stream...</span>
+              <span className="text-xs font-medium">
+                {resolvingStage === 0
+                  ? 'Searching page for video streams...'
+                  : resolvingStage === 1
+                    ? 'Deep-scanning scripts & embeds...'
+                    : resolvingStage === 2
+                      ? 'Checking backup servers...'
+                      : 'Still searching thoroughly, please wait...'}
+              </span>
             </div>
           ) : isEmbed && rawPlaybackUrl ? (
             <iframe
@@ -1767,6 +1957,7 @@ export function VideoPlayerModal({
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
                 if (Number.isFinite(v.duration)) setDuration(v.duration);
+                if (!holdSpeedActive) v.playbackRate = speedRef.current || 1;
                 const sessionKey = `${item.id}:${playbackUrl}`;
                 if (initialTimeAppliedKeyRef.current !== sessionKey) {
                   initialTimeAppliedKeyRef.current = sessionKey;
@@ -1881,9 +2072,9 @@ export function VideoPlayerModal({
 
           {/* Hold-to-2x speed pill (top-center, matching reference video 00:26) */}
           {!isMini && holdSpeedActive && (
-            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 h-8 px-3.5 rounded-lg bg-black/75 backdrop-blur-md text-white text-xs font-semibold flex items-center gap-1.5 shadow-xl">
+            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-30 h-8 px-3.5 rounded-full bg-black/80 border border-white/[0.16] backdrop-blur-md text-white text-xs font-bold flex items-center gap-1.5 shadow-xl">
               <span>2x</span>
-              <FastForward className="w-3.5 h-3.5 text-white fill-white" />
+              <FastForward className="w-3.5 h-3.5 text-[#3DDC97] fill-[#3DDC97]" />
             </div>
           )}
 
@@ -1906,9 +2097,9 @@ export function VideoPlayerModal({
           {/* Vertical Brightness / Volume swipe HUD pill (clean white bar on dark pill, opposite side of thumb) */}
           {!isMini && gestureHud && (
             <div
-              className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-30 w-11 py-3 rounded-full bg-black/68 backdrop-blur-md flex flex-col items-center gap-2.5 shadow-xl ${
-                gestureHud.kind === 'brightness' ? 'right-5' : 'left-5'
-              }`}
+              className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-30 rounded-full bg-black/72 backdrop-blur-md border border-white/[0.14] flex flex-col items-center shadow-xl ${
+                isFullscreen ? 'w-11 py-3 gap-2.5' : 'w-10 py-2 gap-1.5'
+              } ${gestureHud.kind === 'brightness' ? 'right-4' : 'left-4'}`}
             >
               {gestureHud.kind === 'brightness' ? (
                 <Sun className="w-4 h-4 text-white" />
@@ -1917,7 +2108,11 @@ export function VideoPlayerModal({
               ) : (
                 <Volume2 className="w-4 h-4 text-white" />
               )}
-              <div className="w-1.5 h-24 rounded-full bg-white/25 overflow-hidden flex flex-col justify-end">
+              <div
+                className={`w-1.5 rounded-full bg-white/25 overflow-hidden flex flex-col justify-end ${
+                  isFullscreen ? 'h-24' : 'h-14'
+                }`}
+              >
                 <div
                   className="w-full rounded-full bg-white transition-[height] duration-75"
                   style={{ height: toPercentLabel(gestureHud.value) }}
@@ -1933,7 +2128,7 @@ export function VideoPlayerModal({
           {!isMini &&
             !isEmbed &&
             !error &&
-            !(isFullscreen && (showLangMenu || showQualityMenu || showSpeedMenu)) &&
+            !(isFullscreen && anyMenuOpen) &&
             activeSubLang !== 'off' &&
             activeCueText && (
               <div
@@ -2030,33 +2225,95 @@ export function VideoPlayerModal({
                 showOverlay ? 'opacity-100' : 'opacity-0'
               }`}
             >
-              {/* Top scrim: clean subtle Back arrow */}
-              <div
-                data-player-control
-                className={`bg-gradient-to-b from-black/65 via-black/20 to-transparent px-3 pt-2 pb-5 flex items-center justify-between ${
-                  showOverlay ? 'pointer-events-auto' : 'pointer-events-none'
-                }`}
-              >
+              {/* Top scrim: Back (left) + Volume & Settings (right) — scrim stays pointer-events-none so swipe gestures work everywhere */}
+              <div className="pointer-events-none bg-gradient-to-b from-black/72 via-black/25 to-transparent px-3 pt-2 pb-5 flex items-center justify-between">
                 <button
                   type="button"
+                  data-player-control
                   onClick={handleBack}
                   aria-label="Back"
-                  className="w-9 h-9 rounded-full text-white flex items-center justify-center cursor-pointer active:scale-95 transition-transform drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                  className={`w-9 h-9 rounded-full text-white flex items-center justify-center cursor-pointer active:scale-95 transition-transform drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
+                    showOverlay ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
                 >
                   <ArrowLeft className="w-5 h-5" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setSizeMode('mini')}
-                  aria-label="Mini player"
-                  title="Mini player"
-                  className="w-9 h-9 rounded-full text-white flex items-center justify-center cursor-pointer active:scale-95 transition-transform drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                <div
+                  data-player-control
+                  className={`relative flex items-center gap-1 ${
+                    showOverlay ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
                 >
-                  <Minimize2 className="w-4 h-4" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowVolumeSlider((v) => !v);
+                      setShowSettingsMenu(false);
+                      setShowLangMenu(false);
+                      setShowQualityMenu(false);
+                      setShowSpeedMenu(false);
+                    }}
+                    aria-label="Volume"
+                    title="Volume"
+                    className="w-9 h-9 rounded-full text-white flex items-center justify-center cursor-pointer active:scale-95 transition-transform drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                  >
+                    {muted || volume === 0 ? (
+                      <VolumeX className="w-4 h-4" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSettingsMenu(true);
+                      setShowVolumeSlider(false);
+                      setShowLangMenu(false);
+                      setShowQualityMenu(false);
+                      setShowSpeedMenu(false);
+                    }}
+                    aria-label="Player settings"
+                    title="Settings"
+                    className="w-9 h-9 rounded-full text-white flex items-center justify-center cursor-pointer active:scale-95 transition-transform drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                  >
+                    <Settings className="w-4 h-4" />
+                  </button>
+                  {showVolumeSlider && (
+                    <div
+                      data-player-control
+                      className="absolute right-0 top-10 z-40 px-3 py-2 rounded-xl bg-black/88 backdrop-blur-md border border-white/[0.14] flex items-center gap-2.5 shadow-2xl w-48"
+                    >
+                      <button
+                        type="button"
+                        onClick={toggleMute}
+                        aria-label={muted || volume === 0 ? 'Unmute' : 'Mute'}
+                        className="text-white shrink-0 cursor-pointer"
+                      >
+                        {muted || volume === 0 ? (
+                          <VolumeX className="w-4 h-4 text-[#989DA6]" />
+                        ) : (
+                          <Volume2 className="w-4 h-4 text-[#3DDC97]" />
+                        )}
+                      </button>
+                      <input
+                        type="range"
+                        aria-label="Volume level"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={muted ? 0 : volume}
+                        onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                        className="flex-1 accent-[#3DDC97] cursor-pointer h-1.5"
+                      />
+                      <span className="text-[11px] font-semibold text-white tabular-nums w-8 text-right">
+                        {Math.round((muted ? 0 : volume) * 100)}%
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
 
-              {/* Center play/pause — clean minimal white icon (no bulky green circle blocking video) */}
+              {/* Center play/pause — clean minimal white icon */}
               <div className="flex items-center justify-center pointer-events-none">
                 <button
                   type="button"
@@ -2075,14 +2332,14 @@ export function VideoPlayerModal({
                 </button>
               </div>
 
-              {/* Bottom scrim: thin green seekbar + compact single row (Play/Pause · time · Fullscreen) */}
-              <div
-                data-player-control
-                className={`bg-gradient-to-t from-black/82 via-black/35 to-transparent px-3 pt-5 pb-1.5 ${
-                  showOverlay ? 'pointer-events-auto' : 'pointer-events-none'
-                }`}
-              >
-                <div className="flex items-center gap-2.5">
+              {/* Bottom scrim: thin green seekbar + compact row (Play/Pause · Seekbar · time · Mini · Fullscreen) */}
+              <div className="pointer-events-none bg-gradient-to-t from-black/82 via-black/35 to-transparent px-3 pt-5 pb-1.5">
+                <div
+                  data-player-control
+                  className={`flex items-center gap-2 ${
+                    showOverlay ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={togglePlay}
@@ -2095,7 +2352,7 @@ export function VideoPlayerModal({
                       <Play className="w-4 h-4 ml-0.5 fill-current" />
                     )}
                   </button>
-                  <div className="relative flex-1 h-6 flex items-center mx-1">
+                  <div className="relative flex-1 h-6 flex items-center mx-0.5">
                     <div className="relative w-full h-[3px] rounded-full bg-white/30 overflow-visible">
                       <div
                         className="h-full bg-white/45 absolute left-0 top-0 rounded-full"
@@ -2131,8 +2388,21 @@ export function VideoPlayerModal({
                   </span>
                   <button
                     type="button"
+                    onClick={() => {
+                      closeAllMenus();
+                      setSizeMode('mini');
+                    }}
+                    aria-label="Mini player"
+                    title="Mini player"
+                    className="w-7 h-7 text-white flex items-center justify-center shrink-0 cursor-pointer active:scale-95 transition-transform"
+                  >
+                    <PictureInPicture2 className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={enterFullscreen}
                     aria-label="Fullscreen"
+                    title="Fullscreen"
                     className="w-7 h-7 text-white flex items-center justify-center shrink-0 cursor-pointer active:scale-95 transition-transform"
                   >
                     <Maximize className="w-4 h-4" />
@@ -2146,26 +2416,22 @@ export function VideoPlayerModal({
           {!isMini && isFullscreen && !isEmbed && !error && !locked && (
             <div
               className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between transition-opacity duration-150 ${
-                showOverlay && !(showLangMenu || showQualityMenu || showSpeedMenu)
+                showOverlay && !anyMenuOpen
                   ? 'opacity-100'
                   : 'opacity-0'
               }`}
             >
-              {/* Top bar: Back + Title/Episode (left), Mini (right) */}
-              <div
-                data-player-control
-                className={`bg-gradient-to-b from-black/82 via-black/38 to-transparent px-4 pt-3 pb-7 flex items-center justify-between gap-2 ${
-                  showOverlay && !(showLangMenu || showQualityMenu || showSpeedMenu)
-                    ? 'pointer-events-auto'
-                    : 'pointer-events-none'
-                }`}
-              >
+              {/* Top bar: Back + Title/Episode (left), Mini + Settings (right) */}
+              <div className="pointer-events-none bg-gradient-to-b from-black/82 via-black/38 to-transparent px-4 pt-3 pb-7 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <button
                     type="button"
+                    data-player-control
                     onClick={handleBack}
                     aria-label="Back"
-                    className="w-9 h-9 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                    className={`w-9 h-9 text-white flex items-center justify-center shrink-0 cursor-pointer ${
+                      showOverlay && !anyMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
                   >
                     <ArrowLeft className="w-5 h-5" />
                   </button>
@@ -2175,44 +2441,64 @@ export function VideoPlayerModal({
                       : activeTitle}
                   </h2>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div
+                  data-player-control
+                  className={`flex items-center gap-1.5 shrink-0 ${
+                    showOverlay && !anyMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => {
-                      exitFullscreen();
-                      setSizeMode('mini');
+                      closeAllMenus();
+                      exitFullscreen('mini');
                     }}
                     aria-label="Mini player"
+                    title="Mini player"
                     className="w-9 h-9 text-white/90 hover:text-white flex items-center justify-center cursor-pointer"
                   >
-                    <Minimize2 className="w-4 h-4" />
+                    <PictureInPicture2 className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSettingsMenu(true);
+                      setShowVolumeSlider(false);
+                      setShowLangMenu(false);
+                      setShowQualityMenu(false);
+                      setShowSpeedMenu(false);
+                    }}
+                    aria-label="Player settings"
+                    title="Settings"
+                    className="w-9 h-9 text-white/90 hover:text-white flex items-center justify-center cursor-pointer"
+                  >
+                    <Settings className="w-4 h-4" />
                   </button>
                 </div>
               </div>
 
-              {/* Center controls: minimal transparent white icons (↺10 · Play/Pause · ↻10) */}
-              <div
-                data-player-control
-                className={`flex items-center justify-center gap-14 ${
-                  showOverlay && !(showLangMenu || showQualityMenu || showSpeedMenu)
-                    ? 'pointer-events-auto'
-                    : 'pointer-events-none'
-                }`}
-              >
+              {/* Center controls: minimal transparent white icons (↺10 · Play/Pause · ↻10) — gaps pass touches to gestures */}
+              <div className="pointer-events-none flex items-center justify-center gap-14">
                 <button
                   type="button"
+                  data-player-control
                   onClick={() => skipBy(-10)}
                   aria-label="Back 10 seconds"
-                  className="w-12 h-12 text-white flex items-center justify-center relative cursor-pointer active:scale-90 transition-transform drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)]"
+                  className={`w-12 h-12 text-white flex items-center justify-center relative cursor-pointer active:scale-90 transition-transform drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)] ${
+                    showOverlay && !anyMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
                 >
                   <RotateCcw className="w-8 h-8 stroke-[1.75]" />
                   <span className="absolute text-[9px] font-bold tabular-nums mt-0.5">10</span>
                 </button>
                 <button
                   type="button"
+                  data-player-control
                   onClick={togglePlay}
                   aria-label={playing ? 'Pause' : 'Play'}
-                  className="w-14 h-14 text-white flex items-center justify-center cursor-pointer active:scale-90 transition-transform drop-shadow-[0_2px_10px_rgba(0,0,0,0.75)]"
+                  className={`w-14 h-14 text-white flex items-center justify-center cursor-pointer active:scale-90 transition-transform drop-shadow-[0_2px_10px_rgba(0,0,0,0.75)] ${
+                    showOverlay && !anyMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
                 >
                   {playing ? (
                     <Pause className="w-11 h-11 fill-current" />
@@ -2222,9 +2508,12 @@ export function VideoPlayerModal({
                 </button>
                 <button
                   type="button"
+                  data-player-control
                   onClick={() => skipBy(10)}
                   aria-label="Forward 10 seconds"
-                  className="w-12 h-12 text-white flex items-center justify-center relative cursor-pointer active:scale-90 transition-transform drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)]"
+                  className={`w-12 h-12 text-white flex items-center justify-center relative cursor-pointer active:scale-90 transition-transform drop-shadow-[0_2px_8px_rgba(0,0,0,0.7)] ${
+                    showOverlay && !anyMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
                 >
                   <RotateCw className="w-8 h-8 stroke-[1.75]" />
                   <span className="absolute text-[9px] font-bold tabular-nums mt-0.5">10</span>
@@ -2232,27 +2521,21 @@ export function VideoPlayerModal({
               </div>
 
               {/* Bottom scrim: Tap to Lock · thin seekbar · clean icon+label bottom row */}
-              <div
-                data-player-control
-                className={`bg-gradient-to-t from-black/88 via-black/50 to-transparent px-5 pt-6 pb-3 space-y-1.5 ${
-                  showOverlay && !(showLangMenu || showQualityMenu || showSpeedMenu)
-                    ? 'pointer-events-auto'
-                    : 'pointer-events-none'
-                }`}
-              >
+              <div className="pointer-events-none bg-gradient-to-t from-black/88 via-black/50 to-transparent px-5 pt-6 pb-3 space-y-1.5">
                 {/* Inline Tap to Lock on left above seekbar (matching reference video 00:28) */}
                 <div className="flex items-center">
                   <button
                     type="button"
+                    data-player-control
                     onClick={() => {
                       setLocked(true);
                       setUnlockHintVisible(true);
-                      setShowLangMenu(false);
-                      setShowQualityMenu(false);
-                      setShowSpeedMenu(false);
+                      closeAllMenus();
                     }}
                     aria-label="Lock controls"
-                    className="h-7 text-xs font-medium text-white/90 hover:text-white flex items-center gap-1.5 cursor-pointer drop-shadow"
+                    className={`h-7 text-xs font-medium text-white/90 hover:text-white flex items-center gap-1.5 cursor-pointer drop-shadow ${
+                      showOverlay && !anyMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
                   >
                     <Unlock className="w-3.5 h-3.5" />
                     <span>Tap to Lock</span>
@@ -2260,7 +2543,12 @@ export function VideoPlayerModal({
                 </div>
 
                 {/* Thin sleek green seekbar with white dot thumb */}
-                <div className="flex items-center gap-3">
+                <div
+                  data-player-control
+                  className={`flex items-center gap-3 ${
+                    showOverlay && !anyMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
+                >
                   <span className="text-[11px] font-medium text-white tabular-nums shrink-0 drop-shadow">
                     {formatDuration(displayedTime)}
                   </span>
@@ -2301,7 +2589,12 @@ export function VideoPlayerModal({
                 </div>
 
                 {/* Minimal transparent icon+label bottom control bar (matching reference video 00:28) */}
-                <div className="flex items-center justify-between gap-3 pt-0.5">
+                <div
+                  data-player-control
+                  className={`flex items-center justify-between gap-3 pt-0.5 ${
+                    showOverlay && !anyMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
+                >
                   <div className="flex items-center gap-4">
                     <button
                       type="button"
@@ -2325,20 +2618,58 @@ export function VideoPlayerModal({
                         <SkipForward className="w-5 h-5 fill-current" />
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const v = videoRef.current;
-                        const nextMuted = !muted;
-                        if (v) v.muted = nextMuted;
-                        mutedRef.current = nextMuted;
-                        setMuted(nextMuted);
-                      }}
-                      aria-label={muted ? 'Unmute' : 'Mute'}
-                      className="h-8 text-white/90 hover:text-white flex items-center justify-center cursor-pointer"
-                    >
-                      {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-                    </button>
+                    <div className="relative flex items-center">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowVolumeSlider((v) => !v);
+                          resetHideTimer();
+                        }}
+                        aria-label={muted || volume === 0 ? 'Unmute or adjust volume' : 'Volume'}
+                        className="h-8 text-white/90 hover:text-white flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {muted || volume === 0 ? (
+                          <VolumeX className="w-4 h-4" />
+                        ) : (
+                          <Volume2 className="w-4 h-4" />
+                        )}
+                        <span className="text-[11px] font-medium tabular-nums hidden sm:inline">
+                          {Math.round((muted ? 0 : volume) * 100)}%
+                        </span>
+                      </button>
+                      {showVolumeSlider && (
+                        <div
+                          data-player-control
+                          className="absolute left-0 bottom-10 z-40 px-3 py-2 rounded-xl bg-black/88 backdrop-blur-md border border-white/[0.14] flex items-center gap-2.5 shadow-2xl w-48"
+                        >
+                          <button
+                            type="button"
+                            onClick={toggleMute}
+                            aria-label={muted || volume === 0 ? 'Unmute' : 'Mute'}
+                            className="text-white shrink-0 cursor-pointer"
+                          >
+                            {muted || volume === 0 ? (
+                              <VolumeX className="w-4 h-4 text-[#989DA6]" />
+                            ) : (
+                              <Volume2 className="w-4 h-4 text-[#3DDC97]" />
+                            )}
+                          </button>
+                          <input
+                            type="range"
+                            aria-label="Volume level"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={muted ? 0 : volume}
+                            onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                            className="flex-1 accent-[#3DDC97] cursor-pointer h-1.5"
+                          />
+                          <span className="text-[11px] font-semibold text-white tabular-nums w-8 text-right">
+                            {Math.round((muted ? 0 : volume) * 100)}%
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-4">
@@ -2356,8 +2687,10 @@ export function VideoPlayerModal({
                         type="button"
                         onClick={() => {
                           setShowLangMenu((v) => !v);
+                          setShowSettingsMenu(false);
                           setShowQualityMenu(false);
                           setShowSpeedMenu(false);
+                          setShowVolumeSlider(false);
                           setLangDrawerSection('none');
                         }}
                         aria-label="Language"
@@ -2371,8 +2704,10 @@ export function VideoPlayerModal({
                       type="button"
                       onClick={() => {
                         setShowSpeedMenu((s) => !s);
+                        setShowSettingsMenu(false);
                         setShowLangMenu(false);
                         setShowQualityMenu(false);
+                        setShowVolumeSlider(false);
                       }}
                       aria-label="Speed"
                       className={`h-8 text-xs font-semibold tabular-nums cursor-pointer whitespace-nowrap ${
@@ -2386,8 +2721,10 @@ export function VideoPlayerModal({
                         type="button"
                         onClick={() => {
                           setShowQualityMenu((v) => !v);
+                          setShowSettingsMenu(false);
                           setShowLangMenu(false);
                           setShowSpeedMenu(false);
+                          setShowVolumeSlider(false);
                         }}
                         aria-label="Quality"
                         className="h-8 text-xs font-semibold text-white hover:text-[#3DDC97] flex items-center gap-1 cursor-pointer whitespace-nowrap"
@@ -2401,7 +2738,7 @@ export function VideoPlayerModal({
                     )}
                     <button
                       type="button"
-                      onClick={exitFullscreen}
+                      onClick={() => exitFullscreen()}
                       aria-label="Exit fullscreen"
                       className="h-8 text-white/90 hover:text-white flex items-center justify-center cursor-pointer"
                     >
@@ -2413,37 +2750,241 @@ export function VideoPlayerModal({
             </div>
           )}
 
-          {/* Fullscreen slide-in RIGHT side-drawer (matching reference video 00:41–00:43 & 00:47–00:49) */}
-          {!isMini && isFullscreen && !isEmbed && !error && !locked && (showLangMenu || showQualityMenu || showSpeedMenu) && (
+          {/* Fullscreen & Portrait slide-in drawer (matching reference video 00:41–00:49) */}
+          {!isMini && !isEmbed && !error && !(isFullscreen && locked) && anyMenuOpen && (
             <div
               data-player-control
-              className={`absolute inset-y-0 right-0 z-40 ${
-                showLangMenu && hlsAudioTracks.length > 1 && subtitles.length > 0
-                  ? 'w-[360px] max-w-[88%]'
-                  : showLangMenu
-                    ? 'w-[300px] max-w-[84%]'
-                    : 'w-[210px] max-w-[65%]'
-              } bg-[#0D0F12]/92 backdrop-blur-xl border-l border-white/[0.1] p-4 flex flex-col justify-between gap-3 overflow-y-auto shadow-2xl`}
+              className={
+                isFullscreen
+                  ? `absolute inset-y-0 right-0 z-40 ${
+                      showLangMenu && hlsAudioTracks.length > 1 && subtitles.length > 0
+                        ? 'w-[360px] max-w-[88%]'
+                        : showLangMenu || showSettingsMenu
+                          ? 'w-[304px] max-w-[86%]'
+                          : 'w-[215px] max-w-[65%]'
+                    } bg-[#0D0F12]/94 backdrop-blur-xl border-l border-white/[0.1] p-3 flex flex-col justify-between gap-2 overflow-y-auto shadow-2xl`
+                  : 'fixed inset-x-0 bottom-0 z-[140] max-h-[75dvh] rounded-t-2xl bg-[#0D0F12]/98 backdrop-blur-xl border-t border-white/[0.12] p-4 pb-[max(1rem,env(safe-area-inset-bottom))] flex flex-col justify-between gap-3 overflow-y-auto shadow-2xl'
+              }
             >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.08]">
+              <div className={isFullscreen && showSettingsMenu ? 'space-y-2' : 'space-y-3'}>
+                <div className={`flex items-center justify-between gap-2 border-b border-white/[0.08] ${isFullscreen && showSettingsMenu ? 'pb-1.5' : 'pb-2'}`}>
                   <h3 className="text-sm font-semibold text-white">
-                    {showLangMenu ? 'Audio & Subtitles' : showQualityMenu ? 'Quality' : 'Speed'}
+                    {showSettingsMenu
+                      ? 'Player settings'
+                      : showLangMenu
+                        ? 'Audio & Subtitles'
+                        : showQualityMenu
+                          ? 'Quality'
+                          : 'Speed'}
                   </h3>
                   <button
                     type="button"
-                    onClick={() => {
-                      setShowLangMenu(false);
-                      setShowQualityMenu(false);
-                      setShowSpeedMenu(false);
-                      setLangDrawerSection('none');
-                    }}
+                    onClick={closeAllMenus}
                     aria-label="Close panel"
                     className="w-7 h-7 rounded-full bg-white/[0.08] text-white flex items-center justify-center cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
+
+                {showSettingsMenu && (
+                  <div className={isFullscreen ? 'space-y-2' : 'space-y-3.5'}>
+                    {/* Volume slider */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-[#A0A6B1] font-medium flex items-center gap-1.5">
+                          {muted || volume === 0 ? (
+                            <VolumeX className="w-3.5 h-3.5" />
+                          ) : (
+                            <Volume2 className="w-3.5 h-3.5 text-[#3DDC97]" />
+                          )}
+                          Volume
+                        </span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {Math.round((muted ? 0 : volume) * 100)}%
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={toggleMute}
+                          className="h-7 px-2.5 rounded-lg bg-[#171A20] border border-white/[0.08] text-[11px] font-medium text-white cursor-pointer shrink-0"
+                        >
+                          {muted || volume === 0 ? 'Unmute' : 'Mute'}
+                        </button>
+                        <input
+                          type="range"
+                          aria-label="Settings volume"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={muted ? 0 : volume}
+                          onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                          className="flex-1 accent-[#3DDC97] cursor-pointer h-1.5"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Brightness slider */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-[#A0A6B1] font-medium flex items-center gap-1.5">
+                          <Sun className="w-3.5 h-3.5 text-[#3DDC97]" />
+                          Brightness
+                        </span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {Math.round(brightness * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Settings brightness"
+                        min={0.25}
+                        max={1}
+                        step={0.05}
+                        value={brightness}
+                        onChange={(e) => setBrightness(clamp(Number(e.target.value), 0.25, 1))}
+                        className="w-full accent-[#3DDC97] cursor-pointer h-1.5"
+                      />
+                    </div>
+
+                    {/* Screen fit */}
+                    <div className="space-y-1">
+                      <div className="text-xs text-[#A0A6B1] font-medium">Screen fit</div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(['contain', 'cover', 'fill'] as const).map((mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => setFitMode(mode)}
+                            className={`h-7 rounded-lg text-xs font-medium cursor-pointer ${
+                              fitMode === mode
+                                ? 'bg-[#3DDC97]/20 border border-[#3DDC97]/55 text-[#3DDC97]'
+                                : 'bg-[#171A20] border border-white/[0.08] text-white/85'
+                            }`}
+                          >
+                            {getFitModeLabel(mode)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Playback speed */}
+                    <div className="space-y-1">
+                      <div className="text-xs text-[#A0A6B1] font-medium">Playback speed</div>
+                      <div className="grid grid-cols-6 gap-1">
+                        {SPEED_OPTIONS.map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => handleSpeedChange(opt)}
+                            className={`h-7 rounded-lg text-[11px] font-semibold tabular-nums cursor-pointer ${
+                              speed === opt
+                                ? 'bg-[#3DDC97]/20 border border-[#3DDC97]/55 text-[#3DDC97]'
+                                : 'bg-[#171A20] border border-white/[0.08] text-white/85'
+                            }`}
+                          >
+                            {opt}x
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Audio & Subtitles + Quality navigation */}
+                    <div className="pt-1 border-t border-white/[0.08] space-y-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!hasLanguageOptions) return;
+                          setShowSettingsMenu(false);
+                          setShowLangMenu(true);
+                          setLangDrawerSection('none');
+                        }}
+                        disabled={!hasLanguageOptions}
+                        className={`w-full h-8 px-2 rounded-lg flex items-center justify-between text-xs ${
+                          hasLanguageOptions
+                            ? 'hover:bg-white/[0.06] text-white cursor-pointer'
+                            : 'text-[#7F8693] cursor-default'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 font-medium">
+                          <MessageSquareText className="w-3.5 h-3.5" />
+                          Audio & Subtitles
+                        </span>
+                        <span className="flex items-center gap-1 text-[11px] text-[#989DA6]">
+                          {hasLanguageOptions
+                            ? activeSubLang !== 'off'
+                              ? activeSubLang.toUpperCase()
+                              : `${hlsAudioTracks.length || 1} audio`
+                            : 'Single track'}
+                          {hasLanguageOptions && <ChevronRight className="w-3.5 h-3.5" />}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (realQualityOptions.length <= 1) return;
+                          setShowSettingsMenu(false);
+                          setShowQualityMenu(true);
+                        }}
+                        disabled={realQualityOptions.length <= 1}
+                        className={`w-full h-8 px-2 rounded-lg flex items-center justify-between text-xs ${
+                          realQualityOptions.length > 1
+                            ? 'hover:bg-white/[0.06] text-white cursor-pointer'
+                            : 'text-[#7F8693] cursor-default'
+                        }`}
+                      >
+                        <span className="font-medium">Quality</span>
+                        <span className="flex items-center gap-1 text-[11px] text-[#989DA6]">
+                          {realQualityOptions.length > 1
+                            ? selectedHlsQuality >= 0
+                              ? realQualityOptions.find((q) => q.index === selectedHlsQuality)?.label || 'Auto'
+                              : 'Auto'
+                            : 'Original'}
+                          {realQualityOptions.length > 1 && <ChevronRight className="w-3.5 h-3.5" />}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* Quick actions: Mini player & Download */}
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          closeAllMenus();
+                          if (isFullscreen) exitFullscreen('mini');
+                          else setSizeMode('mini');
+                        }}
+                        className="flex-1 h-8 rounded-lg bg-[#171A20] border border-white/[0.08] text-xs font-medium text-white flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <PictureInPicture2 className="w-3.5 h-3.5" />
+                        <span>Mini player</span>
+                      </button>
+                      {downloadStatus.canDownload && onDownload && activeCandidate?.mediaUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDownload({
+                              ...item,
+                              title: activeTitle,
+                              mediaUrl: activeCandidate.mediaUrl!,
+                              isHls: Boolean(activeCandidate.isHls || /\.m3u8(\?|#|$)/i.test(activeCandidate.mediaUrl!)),
+                              downloadable: true,
+                              referer: resolvedReferer,
+                            });
+                            showDownloadNotice(`Downloading ${activeTitle}...`);
+                            closeAllMenus();
+                          }}
+                          className="flex-1 h-8 rounded-lg bg-[#3DDC97] text-[#08110C] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {showLangMenu && (
                   <div
@@ -2689,7 +3230,21 @@ export function VideoPlayerModal({
               className="absolute inset-0 z-30 bg-black/88 flex flex-col items-center justify-center p-5 text-center gap-3"
             >
               <p className="text-xs sm:text-sm text-[#F5F5F7] max-w-sm leading-relaxed">{error}</p>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap justify-center">
+                {candidates.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setUseProxyFallback(false);
+                      setUseDirectFallback(false);
+                      setCandidateIndex((i) => (i + 1) % candidates.length);
+                    }}
+                    className="h-9 px-4 rounded-xl bg-[#1C2128] border border-white/[0.14] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Switch source
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleRetry}
@@ -2777,8 +3332,12 @@ export function VideoPlayerModal({
                   }}
                   className="h-9 px-4 rounded-lg bg-[#3DDC97] text-[#08110C] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Saved</span>
+                  {resolvedActiveDownload.totalBytes > 0 ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>{resolvedActiveDownload.totalBytes > 0 ? 'Saved' : 'Save again'}</span>
                 </a>
               ) : (
                 <button

@@ -685,4 +685,38 @@ test('extractFromHtml emits playable embed card for YouTube/dai.ly/ok.ru URLs an
   assert.equal(wikiRes.mediaUrl, 'https://upload.wikimedia.org/wikipedia/commons/c/c0/Big_Buck_Bunny_4K.webm');
 });
 
+test('resolveVideoFromHtml decodes atob payloads, finds <a> known embeds, decodes base64 data-embed, and skips .mpd manifests', () => {
+  const b64Hls = Buffer.from('https://cdn.deep.example/stream/master.m3u8', 'utf8').toString('base64');
+  const b64Iframe = Buffer.from('<iframe src="https://player.vimeo.com/video/76979871"></iframe>', 'utf8').toString('base64');
+  const html = `
+    <html>
+      <head><title>Deep Stream Page</title></head>
+      <body>
+        <script>
+          const dashOnly = "https://cdn.deep.example/stream/manifest.mpd";
+          const hls = atob("${b64Hls}");
+        </script>
+        <button class="server" data-embed="${b64Iframe}">Server 2</button>
+      </body>
+    </html>
+  `;
+  const deepRes = resolveVideoFromHtml(html, 'https://deep.example/watch/1', 200);
+  assert.equal(deepRes.ok, true);
+  assert.equal(deepRes.mediaUrl, 'https://cdn.deep.example/stream/master.m3u8');
+  assert.equal(deepRes.isHls, true);
+  assert.equal(deepRes.downloadable, true);
+  assert.ok(deepRes.candidates?.some((c) => c.embedUrl?.includes('player.vimeo.com/video/76979871')));
+  assert.ok(!deepRes.candidates?.some((c) => c.mediaUrl?.endsWith('.mpd')));
 
+  const linkEmbedHtml = `
+    <html>
+      <head><title>Blender Movie Download</title></head>
+      <body>
+        <a href="https://vimeo.com/1084537">Streaming on Vimeo</a>
+      </body>
+    </html>
+  `;
+  const linkRes = resolveVideoFromHtml(linkEmbedHtml, 'https://peach.blender.org/download/', 200);
+  assert.equal(linkRes.ok, true);
+  assert.ok(linkRes.embedUrl?.includes('player.vimeo.com/video/1084537'));
+});

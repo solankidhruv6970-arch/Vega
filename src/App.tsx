@@ -567,14 +567,14 @@ export default function App() {
 
   const verifyDownloadInBackground = (entry: DownloadEntry) => {
     const isHls = /\.m3u8(\?|#|$)/i.test(entry.url);
-    if (isHls || !/^https?:\/\//i.test(entry.url)) return;
+    if (!/^https?:\/\//i.test(entry.url)) return;
     const checkUrl = resolveMediaSrc(entry.url, true, entry.filename, entry.referer);
     if (!checkUrl) return;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 8000);
+    const timer = window.setTimeout(() => controller.abort(), 10000);
     fetch(checkUrl, {
       method: 'GET',
-      headers: { Range: 'bytes=0-0' },
+      headers: isHls ? undefined : { Range: 'bytes=0-0' },
       signal: controller.signal,
     })
       .then(async (res) => {
@@ -589,6 +589,10 @@ export default function App() {
             )
           );
           showToast(msg.slice(0, 90));
+          return;
+        }
+        if (isHls) {
+          controller.abort();
           return;
         }
         const rangeHeader = res.headers.get('content-range');
@@ -678,6 +682,18 @@ export default function App() {
   const handleResumeDownload = (id: string) => {
     const entry = downloads.find((d) => d.id === id);
     if (!entry) return;
+    const isHls = /\.m3u8(\?|#|$)/i.test(entry.url);
+    if (isHls || entry.status === 'error') {
+      triggerDirectDownload(entry.url, entry.filename, entry.referer);
+      setDownloads((prev) =>
+        prev.map((d) =>
+          d.id === entry.id ? { ...d, status: 'completed', error: undefined, updatedAt: Date.now() } : d
+        )
+      );
+      verifyDownloadInBackground(entry);
+      showToast(`Downloading ${entry.title}`);
+      return;
+    }
     runDownload(entry, entry.receivedBytes);
   };
 

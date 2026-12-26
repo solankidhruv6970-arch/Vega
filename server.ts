@@ -97,6 +97,38 @@ function sanitizeFilename(input: string): string {
   );
 }
 
+async function safeFetchWithRetry(
+  url: string,
+  options: Parameters<typeof safeFetch>[1] = {},
+  retries = 1
+): Promise<Awaited<ReturnType<typeof safeFetch>>> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const result = await safeFetch(url, options);
+      if (
+        attempt < retries &&
+        (result.response.status === 429 ||
+          result.response.status === 502 ||
+          result.response.status === 503 ||
+          result.response.status === 504)
+      ) {
+        await result.response.body?.cancel().catch(() => {});
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+        continue;
+      }
+      return result;
+    } catch (err) {
+      lastErr = err;
+      const msg = (err as Error)?.message || '';
+      const isPermanent = /restricted network|invalid|unsupported/i.test(msg);
+      if (isPermanent || attempt >= retries) throw err;
+      await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Could not connect to that site.');
+}
+
 // POST /api/extract — Fetches a public website page and extracts photos, videos, titles, pagination, search form
 app.post('/api/extract', async (req, res) => {
   try {
@@ -105,7 +137,7 @@ app.post('/api/extract', async (req, res) => {
       return res.status(400).json({ ok: false, reason: 'Please enter a valid web link.' });
     }
 
-    const { response, finalUrl } = await safeFetch(rawUrl, { timeoutMs: 12000 });
+    const { response, finalUrl } = await safeFetchWithRetry(rawUrl, { timeoutMs: 18000 }, 1);
     const contentType = response.headers.get('content-type') || '';
 
     // Direct image/video URL support
@@ -152,7 +184,7 @@ app.post('/api/extract', async (req, res) => {
             mediaUrl: finalUrl,
             pageUrl: finalUrl,
             mimeType: contentType.split(';')[0],
-            downloadable: !isHls,
+            downloadable: true,
             isHls,
           },
         ],
@@ -427,7 +459,7 @@ async function resolveVideoPage(
     }
   }
 
-  const { response, finalUrl } = await safeFetch(rawUrl, { timeoutMs: 11000 });
+  const { response, finalUrl } = await safeFetchWithRetry(rawUrl, { timeoutMs: 18000 }, 1);
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
   const isHtmlResponse = /text\/html|application\/xhtml\+xml/i.test(contentType);
@@ -466,7 +498,7 @@ async function resolveVideoPage(
 
     const fetchAll = Promise.allSettled(
       pendingLinks.map(async (sl) => {
-        const subRes = await safeFetch(sl.url, { timeoutMs: 2800 });
+        const subRes = await safeFetch(sl.url, { timeoutMs: 4500 });
         const subHtml = await readBodyWithLimit(subRes.response, 2 * 1024 * 1024);
         const subExtracted = extractFromHtml(subHtml, subRes.finalUrl, subRes.response.status);
         if (subExtracted.blocked) return null;
@@ -486,7 +518,7 @@ async function resolveVideoPage(
     );
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutGuard = new Promise<Awaited<typeof fetchAll>>((resolve) => {
-      timer = setTimeout(() => resolve([]), 3200);
+      timer = setTimeout(() => resolve([]), 5000);
     });
     const seasonResults = await Promise.race([
       fetchAll.finally(() => {
@@ -515,7 +547,40 @@ async function resolveVideoPage(
       urlStr
     );
 
-  // If only embed iframe(s) were found, inspect up to 4 candidates IN PARALLEL (+1 nested hop)
+  // Safe oEmbed JSON discovery fallback when no direct stream or iframe was found in HTML
+  if (!resolved.blocked && !resolved.mediaUrl && !resolved.embedUrl) {
+    const oembedMatch = html.match(
+      /<link[^>]+type=["']application\/json\+oembed["'][^>]+href=["']([^"']+)["']|<link[^>]+href=["']([^"']+)["'][^>]+type=["']application\/json\+oembed["']/i
+    );
+    const oembedRaw = oembedMatch?.[1] || oembedMatch?.[2];
+    if (oembedRaw) {
+      try {
+        const oembedUrl = new URL(oembedRaw.replace(/&amp;/gi, '&'), finalUrl).toString();
+        const oRes = await safeFetch(oembedUrl, { timeoutMs: 6000 });
+        if (oRes.response.ok) {
+          const oText = await readBodyWithLimit(oRes.response, 256 * 1024);
+          const oJson = JSON.parse(oText) as { html?: string; thumbnail_url?: string; title?: string };
+          if (typeof oJson.html === 'string') {
+            const iframeSrc = oJson.html.match(/<iframe[^>]+src=["']([^"']+)["']/i)?.[1];
+            if (iframeSrc) {
+              const absIframe = new URL(iframeSrc.replace(/&amp;/gi, '&'), finalUrl).toString();
+              resolved.ok = true;
+              resolved.embedUrl = absIframe;
+              resolved.candidates = [
+                { embedUrl: absIframe, downloadable: false, label: 'Embedded player' },
+              ];
+              if (!resolved.thumbnail && oJson.thumbnail_url) resolved.thumbnail = oJson.thumbnail_url;
+              if (!resolved.title && oJson.title) resolved.title = oJson.title;
+            }
+          }
+        }
+      } catch {
+        // ignore optional oEmbed lookup errors
+      }
+    }
+  }
+
+  // If only embed iframe(s) were found, inspect up to 8 candidates IN PARALLEL (+2 nested hops)
   // to uncover direct MP4/HLS streams whenever openly exposed on any server tab.
   if (resolved.ok && !resolved.mediaUrl && resolved.embedUrl) {
     const embedCandidates = [
@@ -523,7 +588,7 @@ async function resolveVideoPage(
       ...(resolved.candidates ?? [])
         .map((c) => c.embedUrl)
         .filter((u): u is string => Boolean(u && u !== resolved.embedUrl)),
-    ].slice(0, 4);
+    ].slice(0, 8);
 
     if (embedCandidates.every((u) => isKnownIframeOnlyHost(u))) {
       await applySeasonGroups();
@@ -549,10 +614,14 @@ async function resolveVideoPage(
         return { embedUrl, framable: true, referer: refUrl };
       }
       try {
-        const inner = await safeFetch(embedUrl, {
-          timeoutMs: 3800,
-          headers: { Referer: refUrl },
-        });
+        const inner = await safeFetchWithRetry(
+          embedUrl,
+          {
+            timeoutMs: 9000,
+            headers: { Referer: refUrl },
+          },
+          1
+        );
         const innerType = (inner.response.headers.get('content-type') || '').toLowerCase();
         const innerOrigin = new URL(inner.finalUrl).origin + '/';
         const innerIsHtml = /text\/html|application\/xhtml\+xml/i.test(innerType);
@@ -581,14 +650,14 @@ async function resolveVideoPage(
               embedUrl,
               mediaUrl: innerResolved.mediaUrl,
               isHls: innerResolved.isHls,
-              downloadable: !innerResolved.isHls && /\.(mp4|webm)(\?|#|$)/i.test(innerResolved.mediaUrl),
+              downloadable: true,
               subtitles: innerResolved.subtitles,
               referer: innerOrigin,
               framable: true,
             };
           }
-          // One safe nested iframe hop (common on anime/video aggregators)
-          if (depth < 2 && innerResolved.ok && innerResolved.embedUrl && innerResolved.embedUrl !== embedUrl) {
+          // Up to 2 safe nested iframe hops (common on anime/video aggregators)
+          if (depth < 3 && innerResolved.ok && innerResolved.embedUrl && innerResolved.embedUrl !== embedUrl) {
             const nested = await probeOne(innerResolved.embedUrl, innerOrigin, depth + 1);
             if (nested.mediaUrl) {
               return nested;
@@ -632,6 +701,7 @@ async function resolveVideoPage(
     if (streamHit && streamHit.mediaUrl) {
       const merged: Record<string, unknown> = {
         ...resolved,
+        embedUrl: undefined,
         mediaUrl: streamHit.mediaUrl,
         isHls: streamHit.isHls,
         downloadable: streamHit.downloadable,
@@ -855,10 +925,14 @@ app.get('/api/proxy', async (req, res) => {
     let response!: Response;
     let finalUrl = rawUrl;
     for (let i = 0; i < headerAttempts.length; i += 1) {
-      const attempt = await safeFetch(rawUrl, {
-        timeoutMs: 15000,
-        headers: headerAttempts[i],
-      });
+      const attempt = await safeFetchWithRetry(
+        rawUrl,
+        {
+          timeoutMs: 25000,
+          headers: headerAttempts[i],
+        },
+        1
+      );
       response = attempt.response;
       finalUrl = attempt.finalUrl;
 
