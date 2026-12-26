@@ -24,6 +24,7 @@ import {
   RotateCw,
   Scan,
   Settings,
+  Share2,
   SkipForward,
   Sun,
   Unlock,
@@ -601,6 +602,25 @@ export function VideoPlayerModal({
       setDownloadNotice(null);
     }, 3600);
   }, []);
+
+  const handleShare = useCallback(async () => {
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title: activeTitle, url: activePageUrl });
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return;
+        showDownloadNotice('Could not share this link.');
+      }
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(activePageUrl);
+      showDownloadNotice('Link copied.');
+    } catch {
+      showDownloadNotice('Could not share this link.');
+    }
+  }, [activePageUrl, activeTitle, showDownloadNotice]);
 
   useEffect(() => {
     speedRef.current = speed;
@@ -3435,6 +3455,16 @@ export function VideoPlayerModal({
                     <Bookmark className="w-3.5 h-3.5" />
                   )}
                   <span>{inWatchlist ? 'In list' : 'Add to list'}</span>
+                </button>
+              )}
+              {/^https?:\/\//i.test(activePageUrl) && (
+                <button
+                  type="button"
+                  onClick={handleShare}
+                  className="h-9 px-4 rounded-lg border border-white/[0.08] bg-[#171A20] text-[#F5F5F7] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Share</span>
                 </button>
               )}
             </div>
