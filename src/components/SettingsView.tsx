@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, Pencil, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
 import type { MediaSource, VegaSettings } from '../types';
 import { clearServerCache } from '../utils/streamCache';
+import { normalizeServerAddress } from '../utils/url';
 import { SourceAvatar } from './SourceAvatar';
 
 interface SettingsViewProps {
@@ -43,6 +44,32 @@ export function SettingsView({
           Manage saved sources, appearance, playback, subtitles, and local data.
         </p>
       </header>
+
+      <section className="rounded-3xl bg-[#141418] border border-white/[0.08] p-5 space-y-3">
+        <div>
+          <h2 className="text-base font-semibold text-[#F5F5F7]">Server</h2>
+          <p className="text-xs text-[#9B9CA6] mt-0.5">
+            Required in the Android app to browse websites and proxy remote media. Leave blank to use
+            the current web server.
+          </p>
+        </div>
+        <label className="block space-y-1.5">
+          <span className="text-sm text-[#F5F5F7]">Server address</span>
+          <input
+            type="url"
+            aria-label="Server address"
+            placeholder="https://your-server.example"
+            value={settings.serverAddress}
+            onChange={(e) => onUpdateSettings({ serverAddress: e.target.value.trim() })}
+            className="w-full h-10 px-3 rounded-xl bg-[#0E0E12] border border-white/[0.1] text-sm text-[#F5F5F7] placeholder:text-[#626470] focus:border-[#7AB8FF] focus:outline-none"
+          />
+        </label>
+        {settings.serverAddress && !normalizeServerAddress(settings.serverAddress) && (
+          <p role="alert" className="text-xs text-red-300">
+            Enter a valid http:// or https:// server address.
+          </p>
+        )}
+      </section>
 
       {feedback && (
         <div

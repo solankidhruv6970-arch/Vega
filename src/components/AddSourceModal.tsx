@@ -1,7 +1,15 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, Globe, Loader2, Search, ShieldAlert, X } from 'lucide-react';
 import type { BrowsePreview, DiscoverResult, MediaSource } from '../types';
-import { friendlySourceName, looksLikeUrl, normalizeUrlInput, pickColorSeed, resolveMediaSrc } from '../utils/url';
+import {
+  apiUrl,
+  friendlySourceName,
+  getMissingServerMessage,
+  looksLikeUrl,
+  normalizeUrlInput,
+  pickColorSeed,
+  resolveMediaSrc,
+} from '../utils/url';
 import { SourceAvatar } from './SourceAvatar';
 
 interface AddSourceModalProps {
@@ -66,6 +74,12 @@ export function AddSourceModal({ open, onClose, onSaveSource }: AddSourceModalPr
 
     setError(null);
 
+    const missingServerMessage = getMissingServerMessage();
+    if (missingServerMessage) {
+      setError(missingServerMessage);
+      return;
+    }
+
     if (looksLikeUrl(trimmed)) {
       const normalized = normalizeUrlInput(trimmed);
       if (!normalized) {
@@ -74,7 +88,7 @@ export function AddSourceModal({ open, onClose, onSaveSource }: AddSourceModalPr
       }
       setBusy(true);
       try {
-        const res = await fetch(`/api/browse?url=${encodeURIComponent(normalized)}`);
+        const res = await fetch(apiUrl(`/api/browse?url=${encodeURIComponent(normalized)}`));
         const data = await res.json();
         if (!data.ok || !data.preview) {
           commitSource(normalized, friendlySourceName(normalized));
@@ -97,7 +111,7 @@ export function AddSourceModal({ open, onClose, onSaveSource }: AddSourceModalPr
     setBusy(true);
     setMode('results');
     try {
-      const res = await fetch(`/api/discover?q=${encodeURIComponent(trimmed)}`);
+      const res = await fetch(apiUrl(`/api/discover?q=${encodeURIComponent(trimmed)}`));
       const data = await res.json();
       if (!data.ok) {
         setResults([]);
@@ -131,7 +145,7 @@ export function AddSourceModal({ open, onClose, onSaveSource }: AddSourceModalPr
     setCustomTitle(friendlySourceName(item.title));
 
     try {
-      const res = await fetch(`/api/browse?url=${encodeURIComponent(item.url)}`);
+      const res = await fetch(apiUrl(`/api/browse?url=${encodeURIComponent(item.url)}`));
       const data = await res.json();
       if (data.ok && data.preview) {
         setPreview(data.preview);

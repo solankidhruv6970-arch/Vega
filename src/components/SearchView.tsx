@@ -3,6 +3,7 @@ import { Info, Loader2, Search, X } from 'lucide-react';
 import type { MediaItem, MediaSource, SearchTemplate, VegaSettings, WatchProgress } from '../types';
 import { MediaCard } from './MediaCard';
 import { SourceAvatar } from './SourceAvatar';
+import { apiUrl, getMissingServerMessage } from '../utils/url';
 
 interface SearchViewProps {
   sources: MediaSource[];
@@ -61,10 +62,16 @@ export function SearchView({
       return;
     }
 
+    const missingServerMessage = getMissingServerMessage();
+    if (missingServerMessage) {
+      setNotice(missingServerMessage);
+      return;
+    }
+
     setSearching(true);
     setNotice(null);
     try {
-      const res = await fetch('/api/search-site', {
+      const res = await fetch(apiUrl('/api/search-site'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,4 +1,63 @@
+import { Capacitor } from '@capacitor/core';
+
 const URL_LIKE_RE = /^(https?:\/\/)?([a-z0-9-]+\.)+[a-z]{2,}(\/[^\s]*)?$/i;
+const SETTINGS_KEY = 'vega_settings_v1';
+
+export function normalizeServerAddress(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
+}
+
+export function getServerAddress(): string {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return '';
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !('serverAddress' in parsed)) return '';
+    return typeof parsed.serverAddress === 'string' ? parsed.serverAddress.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+export function apiUrl(path: string, serverAddress = getServerAddress()): string {
+  const relativePath = path.startsWith('/') ? path : `/${path}`;
+  if (!serverAddress) return relativePath;
+
+  const base = normalizeServerAddress(serverAddress);
+  if (!base) {
+    throw new Error('Enter a valid http:// or https:// server address in Settings.');
+  }
+  return `${base}${relativePath}`;
+}
+
+export function getMissingServerMessage(): string | null {
+  if (!Capacitor.isNativePlatform()) return null;
+  const address = getServerAddress();
+  if (!address) {
+    return 'Set a Server address in Settings to browse websites or use streaming, subtitles, images, and downloads. The Field Archive works without a server.';
+  }
+  if (!normalizeServerAddress(address)) {
+    return 'Enter a valid http:// or https:// Server address in Settings.';
+  }
+  return null;
+}
 
 export function looksLikeUrl(input: string): boolean {
   const trimmed = input.trim();
@@ -73,7 +132,7 @@ export function resolveMediaSrc(
     params.set('download', '1');
     if (filename) params.set('filename', filename);
   }
-  return `/api/proxy?${params.toString()}`;
+  return apiUrl(`/api/proxy?${params.toString()}`);
 }
 
 export function sanitizeDownloadFilename(title: string, mediaUrl: string, kind: 'photo' | 'video'): string {

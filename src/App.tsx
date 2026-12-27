@@ -30,7 +30,12 @@ import {
   saveWatchlist,
   saveWatchProgress,
 } from './utils/storage';
-import { resolveMediaSrc, sanitizeDownloadFilename } from './utils/url';
+import {
+  apiUrl,
+  getMissingServerMessage,
+  resolveMediaSrc,
+  sanitizeDownloadFilename,
+} from './utils/url';
 import { isLikelySeriesItem } from './utils/seasons';
 import { clearServerCache } from './utils/streamCache';
 import { BottomNav } from './components/BottomNav';
@@ -195,6 +200,12 @@ export default function App() {
         return;
       }
 
+      const missingServerMessage = getMissingServerMessage();
+      if (missingServerMessage) {
+        setSourceError(missingServerMessage);
+        return;
+      }
+
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setSourceError(
           feedCache[source.id]?.items.length
@@ -209,7 +220,7 @@ export default function App() {
       setSourceError(null);
 
       try {
-        const res = await fetch('/api/extract', {
+        const res = await fetch(apiUrl('/api/extract'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: pageUrl ?? source.url }),
@@ -628,6 +639,11 @@ export default function App() {
     }
     if (!item.downloadable && !isHls) {
       showToast('This stream cannot be downloaded directly.');
+      return;
+    }
+    const missingServerMessage = getMissingServerMessage();
+    if (missingServerMessage && /^https?:\/\//i.test(item.mediaUrl)) {
+      showToast(missingServerMessage);
       return;
     }
     const filename = sanitizeDownloadFilename(item.title, item.mediaUrl, item.kind);

@@ -11,6 +11,7 @@ const KEYS = {
 } as const;
 
 export const DEFAULT_SETTINGS: VegaSettings = {
+  serverAddress: '',
   gridColumns: 'auto',
   cardDensity: 'comfortable',
   defaultSpeed: 1,
