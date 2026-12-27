@@ -53,6 +53,21 @@ app.use((_, res, next) => {
   next();
 });
 
+app.use('/api', (req, res, next) => {
+  if (req.headers.origin !== 'https://localhost') return next();
+
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Origin', 'https://localhost');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Accept-Ranges, Content-Length, Content-Range, Content-Disposition'
+  );
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
 // Proxy MIME inference and allowlist live in ./server/proxyHelpers.ts
 
 function sanitizeReferer(rawRef: string | undefined): string | null {
@@ -1211,7 +1226,7 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, cors: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

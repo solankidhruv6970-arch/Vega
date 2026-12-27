@@ -42,7 +42,7 @@ import type {
   VegaSettings,
 } from '../types';
 import { formatDuration } from '../utils/format';
-import { isLikelyRealEmbedUrl, resolveMediaSrc } from '../utils/url';
+import { getMissingServerMessage, isLikelyRealEmbedUrl, resolveMediaSrc } from '../utils/url';
 import {
   buildForYouItems,
   buildSeasonGroups,
@@ -465,6 +465,11 @@ export function VideoPlayerModal({
     : isUsingProxy
       ? resolveMediaSrc(rawPlaybackUrl, false, undefined, resolvedReferer)
       : rawPlaybackUrl;
+  const missingServerMessage = getMissingServerMessage();
+  const displayedError =
+    error && missingServerMessage && (shouldResolveItem || needsCrossOriginProxy)
+      ? missingServerMessage
+      : error;
 
   const isMini = sizeMode === 'mini';
   const isFullscreen = sizeMode === 'fullscreen';
@@ -642,6 +647,13 @@ export function VideoPlayerModal({
   const resolveWatchPage = useCallback(
     async (pageUrl: string, forceRefresh = false, autoAttempt = 0) => {
       if (resolveAbortRef.current) resolveAbortRef.current.abort();
+      const missingServerMessage = getMissingServerMessage();
+      if (missingServerMessage) {
+        setError(missingServerMessage);
+        setResolving(false);
+        return;
+      }
+
       const controller = new AbortController();
       resolveAbortRef.current = controller;
       const timer = window.setTimeout(() => controller.abort(), 60000);
@@ -3291,12 +3303,12 @@ export function VideoPlayerModal({
           )}
 
           {/* Error state inside player */}
-          {!resolving && error && (
+          {!resolving && displayedError && (
             <div
               data-player-control
               className="absolute inset-0 z-30 bg-black/88 flex flex-col items-center justify-center p-5 text-center gap-3"
             >
-              <p className="text-xs sm:text-sm text-[#F5F5F7] max-w-sm leading-relaxed">{error}</p>
+              <p className="text-xs sm:text-sm text-[#F5F5F7] max-w-sm leading-relaxed">{displayedError}</p>
               <div className="flex items-center gap-2 flex-wrap justify-center">
                 {candidates.length > 1 && (
                   <button

@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { EpisodeItem, MediaItem, SeasonGroup, WatchProgress } from '../types';
-import { resolveMediaSrc } from '../utils/url';
+import { apiUrl, resolveMediaSrc } from '../utils/url';
 import { buildSeasonGroups } from '../utils/seasons';
 import { prefetchStream } from '../utils/streamCache';
 import { useBodyScrollLock } from '../utils/scrollLock';
@@ -73,7 +73,7 @@ export function InfoModal({
     // Fetch full info & all seasons/episodes when missing or when page may have additional seasons
     let cancelled = false;
     setLoadingDetails(true);
-    fetch(`/api/info?url=${encodeURIComponent(item.pageUrl)}`)
+    fetch(apiUrl(`/api/info?url=${encodeURIComponent(item.pageUrl)}`))
       .then((r) => r.json())
       .then((data) => {
         if (cancelled || !data.ok) return;

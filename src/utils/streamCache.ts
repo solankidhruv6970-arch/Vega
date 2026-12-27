@@ -1,4 +1,5 @@
 import type { EpisodeItem, RelatedVideoItem, SeasonGroup, SubtitleTrack } from '../types';
+import { apiUrl } from './url';
 
 export interface CachedResolvedStream {
   ok: boolean;
@@ -127,7 +128,7 @@ export async function resolveStreamWithCache(
   }
 
   const task = (async (): Promise<CachedResolvedStream> => {
-    const res = await fetch('/api/resolve-video', {
+    const res = await fetch(apiUrl('/api/resolve-video'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -182,7 +183,7 @@ export function prefetchStream(pageUrl: string | undefined): void {
 }
 
 export async function clearServerCache(): Promise<void> {
-  await fetch('/api/cache-clear', { method: 'POST' });
+  await fetch(apiUrl('/api/cache-clear'), { method: 'POST' });
   memoryCache.clear();
   try {
     if (typeof sessionStorage !== 'undefined') {

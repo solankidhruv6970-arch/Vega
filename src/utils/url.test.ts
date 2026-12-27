@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   friendlySourceName,
+  apiUrl,
   isLikelyRealEmbedUrl,
   looksLikeUrl,
+  normalizeServerAddress,
   normalizeUrlInput,
   resolveMediaSrc,
   sanitizeDownloadFilename,
@@ -37,6 +39,14 @@ test('resolveMediaSrc proxies external URLs and leaves local assets untouched', 
   assert.ok(proxied.startsWith('/api/proxy?'));
   assert.ok(proxied.includes('download=1'));
   assert.equal(resolveMediaSrc('javascript:alert(1)'), '');
+});
+
+test('apiUrl uses relative routes when unset and the configured server when set', () => {
+  assert.equal(apiUrl('/api/extract', ''), '/api/extract');
+  assert.equal(apiUrl('api/proxy?url=x', 'https://media.example/base/'), 'https://media.example/base/api/proxy?url=x');
+  assert.equal(normalizeServerAddress('http://192.168.1.10:3000/'), 'http://192.168.1.10:3000');
+  assert.equal(normalizeServerAddress('javascript:alert(1)'), null);
+  assert.throws(() => apiUrl('/api/extract', 'invalid address'), /valid http/);
 });
 
 test('sanitizeDownloadFilename produces clean filenames with extensions', () => {

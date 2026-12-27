@@ -137,6 +137,7 @@ export interface DownloadEntry {
 export type CardDensity = 'comfortable' | 'compact';
 
 export interface VegaSettings {
+  serverAddress: string;
   gridColumns: 'auto' | 2 | 3 | 4;
   cardDensity: CardDensity;
   defaultSpeed: number;
